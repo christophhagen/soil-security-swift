@@ -28,7 +28,102 @@ The package requires Swift 6.2 or later, and supports macOS 13, iOS 16, tvOS 16,
 
 ## Authentication
 
-TODO
+The `SoilAuthentication` module authenticates a connection with a handshake of SOIL messages, right after the connection is established.
+It's a separate step between the encoding and the components using the connection, so it works with any transport and any encoding:
+
+```
+Transport (FrameConnection) → Encoding (MessageConnection) → Authentication → AuthenticatedConnection (MessageConnection)
+```
+
+Both sides call the same function, each with its own `AuthenticationMethod`:
+
+```swift
+import SoilAuthentication
+
+// Server
+let messages = try await connection.authenticate(using: TokenVerification(token: "secret", identity: "admin"), encoding: JsonMessageEncoding())
+print(messages.remoteIdentity)    // "admin"
+let hosted = await HostedObservableStorage(host: storage, through: messages)
+
+// Client
+let messages = try await connection.authenticate(using: TokenAuthentication(token: "secret"), encoding: JsonMessageEncoding())
+```
+
+The function is also available for message connections, without the `encoding`.
+The returned `AuthenticatedConnection` is used instead of the original connection,
+and holds the messages received after the handshake until its receiver is set.
+Its `remoteIdentity` is the identity of the remote side, or `nil` if the method doesn't authenticate the remote side.
+If the handshake fails, the connection is closed, and an `AuthenticationError` (or the error of a method) is thrown.
+Security events (`authenticated`, `authenticationFailed` and `limitExceeded`) are reported to the optional `onEvent` handler.
+
+### Methods
+
+Both sides must use matching methods, since methods are not negotiated:
+
+| Method | Authenticates | Description |
+| --- | --- | --- |
+| `TokenAuthentication(token:)` and `TokenVerification(token:identity:)` / `(validate:)` | The presenting side | A token is sent to the remote side. Only send it over connections which authenticate the remote side (e.g. TLS). |
+| `SharedKeyAuthentication(identity:keys:)` / `(identity:key:remoteIdentity:)` | Both sides | Both sides prove that they know a key shared by their identities (HMAC-SHA256), without sending it. |
+| `SignatureAuthentication(identity:key:remoteKeys:)` / `(remoteKeys:)` | One or both sides | Each side can sign a challenge with its private key, and verify the remote side with public keys (e.g. `Curve25519`, `P256`). |
+
+With shared keys and signatures, a client can verify the identity of the server, e.g. with signatures:
+
+```swift
+// Server: Proves its identity, and verifies clients
+let method = SignatureAuthentication(identity: "server", key: serverKey, remoteKeys: { clientKeys[$0] })
+// Client: Proves its identity, and verifies the server
+let method = SignatureAuthentication(identity: "sensor", key: clientKey, remoteKeys: { $0 == "server" ? serverPublicKey : nil })
+```
+
+Unknown identities are handled like wrong keys, so that the remote side can't find out which identities exist.
+The handshake only authenticates the start of the connection, so use an encrypted transport to also protect the connection afterwards.
+
+### Rate limiting
+
+Any method can be wrapped to limit the authentication attempts, e.g. for each remote address, with a `RateLimiter` shared by all connections:
+
+```swift
+// Bursts of 5 failed attempts, then one attempt per minute
+let limiter = RateLimiter<String, ContinuousClock>(capacity: 5, refillInterval: .seconds(60))
+
+// For each connection
+let method = verification.rateLimited(by: limiter, key: remoteAddress)
+```
+
+Each attempt consumes a token, which is returned if the remote side is authenticated, so only failed (and concurrent) attempts are limited.
+Limited attempts fail immediately with `AuthenticationError.rateLimited`.
+
+### Handshake messages
+
+The [implementation guide](docs/Authentication.md) specifies the handshake and all methods in detail, with test vectors, for implementations in other languages.
+
+Each handshake message is a data message with an empty path and a set of named fields:
+The data tree has no samples at the root, and each field is a child node with exactly one sample without a timestamp.
+The `type` field (a string) identifies the step of the handshake, and at most 16 fields are allowed.
+
+After the method, both sides confirm the result to each other: Each side sends `type = "accepted"`, and waits for the confirmation of the remote side.
+If the remote side failed to authenticate (or is rate limited), a side sends `type = "rejected"` before closing the connection,
+which the remote side reports as `AuthenticationError.rejected`.
+Other failures (e.g. timeouts or unexpected messages) close the connection without a response.
+
+### Custom methods
+
+New methods implement `AuthenticationMethod`, and exchange `HandshakeMessage`s with the `AuthenticationHandshake`.
+The confirmation is handled by the connection:
+
+```swift
+struct PasswordVerification: AuthenticationMethod {
+
+    func authenticate(_ handshake: AuthenticationHandshake) async throws -> Identity? {
+        let message = try await handshake.receive("password")
+        let user = try message.string("user")
+        guard try await check(user: user, password: message.string("password")) else {
+            throw AuthenticationError.invalidCredentials   // Sends `rejected` to the remote side
+        }
+        return Identity(user, scopes: ["read"])
+    }
+}
+```
 
 ## Encryption
 

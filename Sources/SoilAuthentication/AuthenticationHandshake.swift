@@ -1,0 +1,58 @@
+import Soil
+
+/**
+ Exchanges handshake messages with the remote side, before the connection is used for other messages.
+
+ A handshake is created by the connection for each authentication, and passed to the ``AuthenticationMethod`` of each side.
+ It's only valid until the method returns.
+
+ Messages are received in the order of arrival, and the handshake fails if the connection is closed or the timeout is reached.
+ Messages which arrive before the connection is closed can still be received, e.g. a rejection sent right before closing.
+ */
+public final class AuthenticationHandshake: Sendable {
+
+    private let connection: any MessageConnection
+
+    private let inbox: HandshakeInbox
+
+    init(connection: any MessageConnection, inbox: HandshakeInbox) {
+        self.connection = connection
+        self.inbox = inbox
+    }
+
+    /**
+     Send a message to the remote side.
+     - Parameter message: The message to send
+     - Throws: An ``AuthenticationError`` if the handshake already ended, e.g. ``AuthenticationError/timedOut``
+     */
+    public func send(_ message: HandshakeMessage) async throws(AuthenticationError) {
+        try inbox.checkCanSend()
+        await connection.send(message: message.message).wait()
+    }
+
+    /**
+     Wait for the next message from the remote side.
+     - Returns: The received message
+     - Throws: ``AuthenticationError/invalidMessage`` if the message is not a valid handshake message,
+       or another ``AuthenticationError`` if the handshake ended before a message arrived.
+     */
+    public func receive() async throws(AuthenticationError) -> HandshakeMessage {
+        try HandshakeMessage(decoding: await inbox.next())
+    }
+
+    /**
+     Wait for the next message from the remote side, which must have a specific type.
+     - Parameter type: The expected type of the message
+     - Returns: The received message
+     - Throws: ``AuthenticationError/rejected`` if the remote side rejected this side,
+       ``AuthenticationError/invalidMessage`` if the message has a different type or is not a valid handshake message,
+       or another ``AuthenticationError`` if the handshake ended before a message arrived.
+     */
+    public func receive(_ type: String) async throws(AuthenticationError) -> HandshakeMessage {
+        let message = try await receive()
+        guard message.type == type else {
+            throw message.type == HandshakeMessage.rejected ? .rejected : .invalidMessage
+        }
+        return message
+    }
+}
