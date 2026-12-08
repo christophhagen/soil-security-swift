@@ -642,3 +642,56 @@ struct HandshakeTests {
         #expect(throws: AuthenticationError.invalidMessage) { try decoded.string("nonce") }
     }
 }
+
+// MARK: Custom methods
+
+/// A custom method, where the verifying side sends a challenge, and the other side authenticates it with a shared key
+private struct ChallengeAuthentication: AuthenticationMethod {
+
+    let key: HMACKey
+
+    let isVerifying: Bool
+
+    func authenticate(_ handshake: AuthenticationHandshake) async throws -> Identity? {
+        guard isVerifying else {
+            let nonce = try await handshake.receive("challenge").data("nonce", count: 32)
+            let proof = key.sign(handshake.proofData("custom-challenge", .data(nonce)))
+            try await handshake.send(HandshakeMessage("proof", ["proof": .data(proof)]))
+            return nil
+        }
+        let nonce = SecureRandom.bytes(32)
+        try await handshake.send(HandshakeMessage("challenge", ["nonce": .data(nonce)]))
+        let proof = try await handshake.receive("proof").data("proof")
+        guard key.verify(proof, for: handshake.proofData("custom-challenge", .data(nonce))) else {
+            throw AuthenticationError.invalidCredentials
+        }
+        return Identity("device", scopes: ["read"], attributes: ["expires": .integer(1_000)])
+    }
+}
+
+@Suite("Custom methods")
+struct CustomMethodTests {
+
+    @Test("Custom proofs are bound to the channel, and identities carry attributes")
+    func boundProof() async throws {
+        let key = HMACKey(data: SecureRandom.bytes(32))
+        let binding = SecureRandom.bytes(32)
+        let result = await handshake(
+            client: ChallengeAuthentication(key: key, isVerifying: false),
+            server: ChallengeAuthentication(key: key, isVerifying: true),
+            clientBinding: binding,
+            serverBinding: binding)
+        let identity = try #require(try result.server.get().remoteIdentity)
+        #expect(identity.attributes["expires"] == .integer(1_000))
+        #expect(identity == Identity("device", scopes: ["read"], attributes: ["expires": .integer(1_000)]))
+        #expect(identity != Identity("device", scopes: ["read"]))
+
+        let mismatch = await handshake(
+            client: ChallengeAuthentication(key: key, isVerifying: false),
+            server: ChallengeAuthentication(key: key, isVerifying: true),
+            clientBinding: binding,
+            serverBinding: SecureRandom.bytes(32))
+        #expect(mismatch.serverError == .invalidCredentials)
+        #expect(mismatch.clientError == .rejected)
+    }
+}

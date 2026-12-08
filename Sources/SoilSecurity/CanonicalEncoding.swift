@@ -9,11 +9,25 @@ import Soil
  Numbers are 8 bytes big-endian (doubles as their bit pattern),
  strings, data, paths, lists and maps are prefixed with their length (8 bytes big-endian),
  and the entries of maps are sorted by the UTF-8 bytes of their keys.
+
+ The encoding is specified in the implementation guide of the authentication (`docs/Authentication.md`),
+ and can be used by custom methods to compute proofs which other implementations can verify.
  */
-package enum CanonicalEncoding {
+public enum CanonicalEncoding {
+
+    /**
+     Encode a value.
+     - Parameter value: The value to encode
+     - Returns: The canonical representation of the value
+     */
+    public static func encode(_ value: Value) -> Data {
+        var data = Data()
+        append(value, to: &data)
+        return data
+    }
 
     /// Append a value to the data
-    package static func append(_ value: Value, to data: inout Data) {
+    public static func append(_ value: Value, to data: inout Data) {
         switch value {
         case .null:
             data.append(0)
@@ -44,7 +58,7 @@ package enum CanonicalEncoding {
     }
 
     /// Append named values, sorted by the UTF-8 bytes of the names
-    package static func append(_ fields: [String: Value], to data: inout Data) {
+    public static func append(_ fields: [String: Value], to data: inout Data) {
         append(UInt64(fields.count), to: &data)
         for (key, value) in fields.sorted(by: { $0.key.utf8.lexicographicallyPrecedes($1.key.utf8) }) {
             append(key, to: &data)
@@ -53,18 +67,18 @@ package enum CanonicalEncoding {
     }
 
     /// Append a string with its length
-    package static func append(_ string: String, to data: inout Data) {
+    public static func append(_ string: String, to data: inout Data) {
         append(Data(string.utf8), to: &data)
     }
 
     /// Append bytes with their length
-    package static func append(_ bytes: Data, to data: inout Data) {
+    public static func append(_ bytes: Data, to data: inout Data) {
         append(UInt64(bytes.count), to: &data)
         data.append(bytes)
     }
 
     /// Append an integer as 8 bytes big-endian
-    package static func append(_ integer: UInt64, to data: inout Data) {
+    public static func append(_ integer: UInt64, to data: inout Data) {
         withUnsafeBytes(of: integer.bigEndian) { data.append(contentsOf: $0) }
     }
 }

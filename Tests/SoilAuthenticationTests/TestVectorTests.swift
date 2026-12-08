@@ -97,6 +97,13 @@ struct TestVectorTests {
             """), for: mutual))
     }
 
+    @Test("Proof data example")
+    func proofDataExample() {
+        #expect(proofData("L", "a", .null) == hex("0600000000000000030300000000000000014c0300000000000000016100"))
+        let binding = Data([1, 2])
+        #expect(proofData("L", "a", channelBinding: binding) == CanonicalEncoding.encode(.list(["L", "a", .data(binding)])))
+    }
+
     private func hex(_ string: String) -> Data {
         let digits = Array(string.utf8)
         return Data(stride(from: 0, to: digits.count, by: 2).map { UInt8(String(decoding: digits[$0...$0 + 1], as: UTF8.self), radix: 16)! })

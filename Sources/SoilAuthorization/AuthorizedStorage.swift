@@ -2,7 +2,7 @@ import Soil
 import SoilSecurity
 
 /**
- A storage that restricts reads, writes, and deletes of a wrapped storage according to an ``AccessPolicy``.
+ A storage that restricts reads, writes, and deletes of a wrapped storage according to an ``AccessControl``, e.g. an ``AccessPolicy``.
 
  Denied parts of an operation are silently ignored:
  - Writes only store the permitted parts of a tree.
@@ -24,7 +24,7 @@ public struct AuthorizedStorage: Storage {
     private let filter: AccessFilter
 
     /// The policy applied to the storage
-    public var policy: AccessPolicy {
+    public var policy: any AccessControl {
         filter.policy
     }
 
@@ -40,7 +40,7 @@ public struct AuthorizedStorage: Storage {
      - Parameter identity: The identity of the component restricted by the policy, used for security events
      - Parameter onEvent: A handler for security events, called for each fully or partially denied operation
      */
-    public init(wrapping storage: any Storage, policy: AccessPolicy, identity: String, onEvent: SecurityEventHandler? = nil) {
+    public init(wrapping storage: any Storage, policy: any AccessControl, identity: String, onEvent: SecurityEventHandler? = nil) {
         self.storage = storage
         self.filter = .init(policy: policy, identity: identity, onEvent: onEvent)
     }

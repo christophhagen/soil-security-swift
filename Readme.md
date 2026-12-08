@@ -10,7 +10,7 @@ The package contains:
 - `SoilSecurity`: Shared primitives, such as signing keys, rate limiting and security events.
 
 The modules only depend on SOIL and [Swift Crypto](https://github.com/apple/swift-crypto), and work with any transport and encoding.
-The design and possible extensions are described in the [roadmap](docs/Roadmap.md).
+Planned changes and possible extensions are described in the [roadmap](docs/Roadmap.md).
 
 ## Installation
 
@@ -140,10 +140,16 @@ struct PasswordVerification: AuthenticationMethod {
         guard try await check(user: user, password: message.string("password")) else {
             throw AuthenticationError.invalidCredentials   // Sends `rejected` to the remote side
         }
-        return Identity(user, scopes: ["read"])
+        return Identity(user, scopes: ["read"], attributes: ["expires": .integer(expiry)])
     }
 }
 ```
+
+The `attributes` of an `Identity` pass additional information (e.g. the expiry of a token) to the access policies and the application.
+Methods which prove the knowledge of a key should sign `handshake.proofData(label, values...)`,
+which uses the canonical encoding of the implementation guide, and includes the channel binding.
+Custom components can report their own events with `SecurityEvent.custom(name:identity:details:logLevel:)`.
+Other encrypted transports (e.g. TLS) can implement `ChannelBound`, so that their channel binding is used automatically.
 
 ## Encryption
 
@@ -241,17 +247,15 @@ import SoilAuthorization
 let shared = SharedObservingStorage(wrapping: storage)
 
 // Server: after authenticating a client
-let client = await shared.makeClient()
-let hosted = await messages.host(client, policy: { identity, scopes in
-    var policy = AccessPolicy()                                     // Denies everything
-    policy.allow(.read, at: ["sensors"])                            // The full sub-tree
-    policy.deny(.read, at: ["sensors", "internal"])
-    policy.allow(.all, at: ["users", identity ?? ""])
-    if scopes.contains("config") {
-        policy.allow([.write, .delete], at: ["config"], depth: 0)   // Only the node itself
-    }
-    return policy
-}, onEvent: logger.log(securityEvent:))
+let identity = messages.remoteIdentity
+var policy = AccessPolicy()                                         // Denies everything
+policy.allow(.read, at: ["sensors"])                                // The full sub-tree
+policy.deny(.read, at: ["sensors", "internal"])
+policy.allow(.all, at: ["users", identity?.name ?? ""])
+if identity?.scopes.contains("config") == true {
+    policy.allow([.write, .delete], at: ["config"], depth: 0)       // Only the node itself
+}
+let hosted = await messages.host(await shared.makeClient(), policy: policy, onEvent: logger.log(securityEvent:))
 ```
 
 The returned `HostedObservableStorage` must be retained for as long as the connection is used.
@@ -275,6 +279,36 @@ Denied parts of an operation are removed instead of rejecting the operation:
 
 Reads are filtered before the hosted storage creates the responses, so the remote side always receives complete responses and never waits for a timeout.
 Each fully or partially denied operation is reported as `SecurityEvent.accessDenied`.
+
+### Changing permissions
+
+A `DynamicAccessControl` changes the permissions of a connection while it is used, e.g. to revoke access:
+
+```swift
+let control = DynamicAccessControl(policy)
+let hosted = await messages.host(client, policy: control)
+...
+control.update(.denyAll)    // Applies to all following operations
+```
+
+### Custom access control
+
+The authorized components accept any `AccessControl`, so other models (e.g. rules depending on the time,
+or on the attributes of an identity) can be implemented. Only `isPermitted(_:at:)` is required:
+
+```swift
+struct OwnDataOnly: AccessControl {
+
+    let identity: String
+
+    func isPermitted(_ operation: AccessOperation, at path: Path) -> Bool {
+        path.starts(with: ["users", identity])
+    }
+}
+```
+
+The default implementations check each node of a tree, and can be replaced with more efficient checks for regions
+(`permitsAll` and `mayPermitAny`), like the implementation of `AccessPolicy`.
 
 ## License
 

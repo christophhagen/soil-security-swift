@@ -106,6 +106,19 @@ import Testing
     #expect(event.logLevel == .warning)
 }
 
+@Test func customEventsHaveTheirOwnLevel() {
+    let event = SecurityEvent.custom(name: "tokenExpired", identity: "sensor", details: "Expired 5 minutes ago", logLevel: .info)
+    #expect(event.description == "tokenExpired by 'sensor': Expired 5 minutes ago")
+    #expect(event.logLevel == .info)
+    #expect(SecurityEvent.custom(name: "quota", identity: nil, details: "10 messages").logLevel == .warning)
+}
+
+@Test func canonicalEncodingOfSingleValues() {
+    var data = Data()
+    CanonicalEncoding.append(.list(["a", .integer(1)]), to: &data)
+    #expect(CanonicalEncoding.encode(.list(["a", .integer(1)])) == data)
+}
+
 // MARK: Held elements
 
 @Test func messageSizeGrowsWithContent() {

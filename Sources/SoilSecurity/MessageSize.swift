@@ -7,7 +7,7 @@ import Soil
  The estimate is the size of all strings and binary data, plus a fixed overhead for each message, node, sample and value.
  It's independent of the message encoding, and doesn't need to be exact, only proportional to the actual memory.
  */
-package enum MessageSize {
+public enum MessageSize {
 
     /// The estimated overhead of a message, e.g. its type, count and dates
     private static let messageOverhead = 64
@@ -22,7 +22,7 @@ package enum MessageSize {
     private static let valueOverhead = 16
 
     /// Estimate the memory occupied by a message, in bytes
-    package static func estimate(_ message: Message) -> Int {
+    public static func estimate(_ message: Message) -> Int {
         messageOverhead + estimate(message.path) + estimate(message.data)
     }
 

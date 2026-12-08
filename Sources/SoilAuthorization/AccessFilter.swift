@@ -8,7 +8,7 @@ import SoilSecurity
  */
 struct AccessFilter: Sendable {
 
-    let policy: AccessPolicy
+    let policy: any AccessControl
 
     /// The identity of the component restricted by the policy, used for security events
     let identity: String

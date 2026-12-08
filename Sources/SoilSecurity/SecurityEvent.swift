@@ -25,6 +25,15 @@ public enum SecurityEvent: Sendable {
 
     /// The remote side violated a protocol, e.g. by sending a modified encrypted frame
     case protocolViolation(reason: String)
+
+    /**
+     An event of a custom component, e.g. a custom authentication method or rate limit.
+     - Parameter name: A short name identifying the kind of event, e.g. `"tokenExpired"`
+     - Parameter identity: The identity of the component causing the event, if known
+     - Parameter details: A description of the event, which must not contain secrets
+     - Parameter logLevel: The log level of the event
+     */
+    case custom(name: String, identity: String?, details: String, logLevel: LogLevel = .warning)
 }
 
 /// Receives security events
@@ -46,6 +55,8 @@ extension SecurityEvent: CustomStringConvertible {
             "Limit exceeded" + (identity.map { " by '\($0)'" } ?? "") + ": \(limit)"
         case .protocolViolation(let reason):
             "Protocol violation: \(reason)"
+        case .custom(let name, let identity, let details, _):
+            name + (identity.map { " by '\($0)'" } ?? "") + ": \(details)"
         }
     }
 
@@ -55,6 +66,7 @@ extension SecurityEvent: CustomStringConvertible {
         case .authenticated: .info
         case .authenticationFailed, .encryptionFailed, .accessDenied, .limitExceeded: .warning
         case .protocolViolation: .error
+        case .custom(_, _, _, let logLevel): logLevel
         }
     }
 }

@@ -2,7 +2,7 @@ import Soil
 import SoilSecurity
 
 /**
- An observable storage that restricts access to a wrapped storage according to an ``AccessPolicy``.
+ An observable storage that restricts access to a wrapped storage according to an ``AccessControl``, e.g. an ``AccessPolicy``.
 
  Reads, writes, and deletes are filtered like in ``AuthorizedStorage``.
  Subscriptions can be made for any path, but data pushed to the receiver is filtered by the read rules,
@@ -22,7 +22,7 @@ public struct AuthorizedObservableStorage: ObservableStorage {
     private let filter: AccessFilter
 
     /// The policy applied to the storage
-    public var policy: AccessPolicy {
+    public var policy: any AccessControl {
         filter.policy
     }
 
@@ -38,7 +38,7 @@ public struct AuthorizedObservableStorage: ObservableStorage {
      - Parameter identity: The identity of the component restricted by the policy, used for security events
      - Parameter onEvent: A handler for security events, called for each fully or partially denied operation
      */
-    public init(wrapping storage: any ObservableStorage, policy: AccessPolicy, identity: String, onEvent: SecurityEventHandler? = nil) {
+    public init(wrapping storage: any ObservableStorage, policy: any AccessControl, identity: String, onEvent: SecurityEventHandler? = nil) {
         self.storage = storage
         self.filter = .init(policy: policy, identity: identity, onEvent: onEvent)
     }

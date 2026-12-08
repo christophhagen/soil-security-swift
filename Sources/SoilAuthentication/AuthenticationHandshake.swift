@@ -66,4 +66,17 @@ public final class AuthenticationHandshake: Sendable {
         }
         return message
     }
+
+    /**
+     Get the data covered by a proof (e.g. a signature or authentication code), bound to the channel of this handshake.
+
+     The data is the canonical encoding of a list with the label, the values and the ``channelBinding`` (if present),
+     as specified in the implementation guide, so that proofs of custom methods can be verified by other implementations.
+     - Parameter label: The purpose of the proof, which is unique to the method and step, so that it can't be used for other purposes
+     - Parameter values: The values bound to the proof, e.g. the identities and nonces of both sides
+     - Returns: The data to sign or authenticate
+     */
+    public func proofData(_ label: String, _ values: Value...) -> Data {
+        SoilAuthentication.proofData(label, values, channelBinding: channelBinding)
+    }
 }

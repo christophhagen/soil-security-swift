@@ -2,7 +2,7 @@ import Soil
 import SoilSecurity
 
 /**
- A receiver that only forwards the parts of trees permitted by the write rules of an ``AccessPolicy``.
+ A receiver that only forwards the parts of trees permitted by the write rules of an ``AccessControl``, e.g. an ``AccessPolicy``.
 
  Use it for components that only receive data, e.g. the receiver of data from a remote connection.
  */
@@ -14,7 +14,7 @@ public struct AuthorizedReceiver: Receiver {
     private let filter: AccessFilter
 
     /// The policy applied to the received data
-    public var policy: AccessPolicy {
+    public var policy: any AccessControl {
         filter.policy
     }
 
@@ -30,7 +30,7 @@ public struct AuthorizedReceiver: Receiver {
      - Parameter identity: The identity of the component restricted by the policy, used for security events
      - Parameter onEvent: A handler for security events, called for each fully or partially denied write
      */
-    public init(wrapping receiver: any Receiver, policy: AccessPolicy, identity: String, onEvent: SecurityEventHandler? = nil) {
+    public init(wrapping receiver: any Receiver, policy: any AccessControl, identity: String, onEvent: SecurityEventHandler? = nil) {
         self.receiver = receiver
         self.filter = .init(policy: policy, identity: identity, onEvent: onEvent)
     }

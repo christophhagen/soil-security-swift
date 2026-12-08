@@ -14,8 +14,10 @@ let nonceSize = 32
  - Parameter channelBinding: The channel binding of the connection, which is appended to the values, if present
  */
 func proofData(_ label: String, _ values: Value..., channelBinding: Data? = nil) -> Data {
-    var data = Data()
+    proofData(label, values, channelBinding: channelBinding)
+}
+
+func proofData(_ label: String, _ values: [Value], channelBinding: Data?) -> Data {
     let binding = channelBinding.map { [Value.data($0)] } ?? []
-    CanonicalEncoding.append(.list([.string(label)] + values + binding), to: &data)
-    return data
+    return CanonicalEncoding.encode(.list([.string(label)] + values + binding))
 }

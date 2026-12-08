@@ -566,6 +566,7 @@ New methods should follow the same structure, so that they can be combined with 
 - Bind proofs to a unique label, both identities and fresh random nonces of the verifying side,
   using the [proof data](#proof-data) format.
 - Append the [channel binding](#channel-binding) to the proof data, if it is provided.
+  The Swift implementation provides both with `AuthenticationHandshake.proofData(label, values...)`.
 - Handle unknown identities like wrong credentials, also in timing.
 - Reject messages which make the values of both sides equal (e.g. the own nonce), so that reflected messages are detected.
 - Compare secrets and authentication codes in constant time.

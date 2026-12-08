@@ -1,6 +1,7 @@
 import Foundation
 import Testing
 import Soil
+import SoilAuthentication
 import SoilAuthorization
 import SoilSecurity
 import SoilTestSupport
@@ -410,6 +411,125 @@ struct AuthorizedRemoteTests {
         })
         #expect(await storage.currentValue(for: ["a"]) == .integer(1))
         #expect(await storage.currentValue(for: ["d"]) == .integer(4))
+        _ = hosted
+    }
+}
+
+// MARK: Custom access control
+
+/// Permits operations on the paths starting with a prefix, without the optimized checks of a policy
+private struct PrefixControl: AccessControl {
+
+    let prefix: Path
+
+    let operations: Set<AccessOperation>
+
+    func isPermitted(_ operation: AccessOperation, at path: Path) -> Bool {
+        operations.contains(operation) && path.starts(with: prefix)
+    }
+}
+
+@Suite("Custom access control")
+struct CustomAccessControlTests {
+
+    @Test("Default pruning matches the pruning of a policy")
+    func pruning() {
+        let control = PrefixControl(prefix: ["b"], operations: [.read])
+        var policy = AccessPolicy()
+        policy.allow(.read, at: ["b"])
+
+        var didRemove = false
+        let pruned = control.prune(sampleTree(), at: [], for: .read, didRemove: &didRemove)
+        #expect(didRemove)
+        #expect(pruned.map { Set($0.children.keys) } == ["b"])
+        #expect(pruned?.children["b"]?.children["c"]?.currentValue == .integer(3))
+        #expect(pruned?.isEqual(to: policy.prune(sampleTree(), at: [], for: .read)!) == true)
+        #expect(control.prune(sampleTree(), at: [], for: .write) == nil)
+
+        // Permitted nodes are kept without samples, like with policies
+        let structure = SampleTree(children: ["b": SampleTree()])
+        #expect(control.prune(structure, at: [], for: .read)?.children["b"] != nil)
+        #expect(control.permittedNodes(.read, in: sampleTree(), at: []).sorted { $0.count < $1.count } == [["b"], ["b", "c"]])
+    }
+
+    @Test("Custom controls restrict storages")
+    func storage() async {
+        let storage = await filledStorage()
+        let denials = DenialCollector()
+        let authorized = storage.authorized(by: PrefixControl(prefix: ["b"], operations: [.read, .delete]), for: "client", onEvent: denials.handler)
+
+        let tree = await authorized.currentTree(for: [])
+        #expect(Set(tree.children.keys) == ["b"])
+        #expect(await authorized.currentTree(for: ["a"]).isEmpty)
+
+        await authorized.delete(path: [], from: nil, to: nil, depth: nil).wait()
+        #expect(await storage.currentValue(for: ["a"]) == .integer(1))
+        #expect(await storage.currentValue(for: ["b"]) == nil)
+        #expect(await storage.currentValue(for: ["b", "c"]) == nil)
+        #expect(denials.denials.contains(Denial(.read, [])))
+        #expect(denials.denials.contains(Denial(.delete, [])))
+    }
+
+    @Test("Dynamic access control changes the rules of existing wrappers")
+    func dynamic() async {
+        let storage = await filledStorage()
+        let control = DynamicAccessControl(.allowAll)
+        let authorized = storage.authorized(by: control, for: "client")
+        #expect(await authorized.currentValue(for: ["a"]) == .integer(1))
+
+        control.update(.denyAll)
+        #expect(await authorized.currentValue(for: ["a"]) == nil)
+        await authorized.accept(.integer(10), for: ["a"]).wait()
+        #expect(await storage.currentValue(for: ["a"]) == .integer(1))
+
+        var policy = AccessPolicy()
+        policy.allow(.write, at: ["a"])
+        control.update(policy)
+        await authorized.accept(.integer(10), for: ["a"]).wait()
+        #expect(await storage.currentValue(for: ["a"]) == .integer(10))
+    }
+
+    @Test("Subscribers only receive data permitted by the current rules")
+    func dynamicPush() async {
+        let control = DynamicAccessControl(.allowAll)
+        let authorized = ObservingStorage(wrapping: InMemoryStorage()).authorized(by: control, for: "client")
+        let collector = TreeCollector()
+        await authorized.setReceiver(collector).wait()
+        await authorized.include([], depth: nil).wait()
+
+        await authorized.storage.accept(.integer(1), for: ["a"]).wait()
+        control.update(.denyAll)
+        await authorized.storage.accept(.integer(2), for: ["a"]).wait()
+
+        #expect(await eventually { collector.trees.count >= 1 })
+        try? await Task.sleep(for: .milliseconds(50))
+        #expect(collector.trees.map(\.tree.currentValue) == [.integer(1)])
+    }
+}
+
+@Suite("Hosting over authenticated connections")
+struct AuthenticatedHostingTests {
+
+    @Test("The policy restricts the authenticated remote side")
+    func host() async throws {
+        let storage = await filledStorage()
+        let denials = DenialCollector()
+        let (serverSide, clientSide) = MemoryConnection.pair()
+        let (server, client) = await connect(
+            server: serverSide,
+            client: clientSide,
+            serverSide: { try await $0.authenticate(using: TokenVerification(token: "secret", identity: "client"), encoding: BinaryMessageEncoding()) },
+            clientSide: { try await $0.authenticate(using: TokenAuthentication(token: "secret"), encoding: BinaryMessageEncoding()) })
+        let messages = try server.get()
+
+        var policy = AccessPolicy()
+        policy.allow(.read, at: ["a"])
+        let hosted = await messages.host(ObservingStorage(wrapping: storage), policy: policy, onEvent: denials.handler)
+        let remote = await RemoteStorage(connection: try client.get(), requestTimeout: 2)
+
+        let tree = await remote.currentTree(for: [])
+        #expect(Set(tree.children.keys) == ["a"])
+        #expect(denials.denials.contains(Denial(.read, [], identity: "client")))
         _ = hosted
     }
 }
