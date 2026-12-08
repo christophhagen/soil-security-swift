@@ -12,8 +12,10 @@ import SoilSecurity
 /**
  Present a token to the remote side, which checks it with ``TokenVerification``.
 
- The remote side is not authenticated, so the token should only be sent over connections which authenticate the remote side
- (e.g. TLS), since it's transmitted as is.
+ The remote side is not authenticated, and the token is transmitted as is, so the token must only be sent over connections
+ which encrypt it and authenticate the remote side, e.g. an `EncryptedConnection` with `SignatureEncryption(remoteKey:)`
+ (or `SharedKeyEncryption`), or TLS. Over a plain connection, or encryption without authentication (`KeyExchangeEncryption`),
+ an attacker can read the token, or pretend to be the remote side to obtain it.
  Use ``SharedKeyAuthentication`` or ``SignatureAuthentication`` to avoid sending the secret.
  */
 public struct TokenAuthentication: AuthenticationMethod {

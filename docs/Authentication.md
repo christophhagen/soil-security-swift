@@ -14,6 +14,7 @@ The key words "must", "must not", "should" and "may" are used as in [RFC 2119](h
 - [Handshake procedure](#handshake-procedure)
 - [Errors](#errors)
 - [Canonical encoding and proofs](#canonical-encoding-and-proofs)
+- [Channel binding](#channel-binding)
 - [Token authentication](#token-authentication)
 - [Shared key authentication](#shared-key-authentication)
 - [Signature authentication](#signature-authentication)
@@ -250,11 +251,37 @@ For example, `proofData("L", string("a"), null)` is:
 
 Since every value is prefixed with its type and length, values can't be shifted between each other.
 
+## Channel binding
+
+A channel binding is a secret value which is unique to an underlying encrypted connection, and identical on both sides,
+such as the `channelBinding` of an [encrypted connection](Encryption.md#key-derivation) (32 bytes).
+If the application provides a channel binding to the handshake, the shared key and signature methods append it
+to their proof data as a **data** value, after all other values:
+
+```
+proofData(label, v1, v2, ..., data(channel binding))
+```
+
+Without a channel binding, nothing is appended, so the proofs are the same as without encryption.
+
+The binding prevents an attacker in the middle from relaying the handshake between two encrypted connections,
+e.g. if the encryption itself doesn't authenticate the remote side (an ephemeral key exchange):
+The attacker has a different encrypted connection with each side, so a proof created for one connection is invalid on the other.
+
+Channel bindings are not negotiated: Both sides must provide the channel binding, otherwise the proofs don't match,
+and the handshake fails with `invalidCredentials`. The token method can't be bound, since the token itself is transmitted.
+
+The Swift implementation uses the channel binding of an `EncryptedConnection` automatically, when it is authenticated
+with `authenticate(using:encoding:)`, so that the binding can't be forgotten. An explicitly provided channel binding takes precedence.
+Other implementations should also bind the authentication to an underlying encrypted connection by default.
+
 ## Token authentication
 
 A one-way method: One side presents a token, and the other side verifies it and determines the identity.
 The presenting side does not authenticate the remote side, so tokens must only be sent over connections which
-authenticate the remote side by other means (e.g. TLS), since the token is transmitted as is.
+encrypt them and authenticate the remote side by other means, since the token is transmitted as is:
+e.g. an [encrypted connection](Encryption.md) with signature encryption verifying the server, shared key encryption, or TLS.
+Encryption without authentication (a plain key exchange) is not sufficient, since an attacker in the middle can obtain the token.
 
 ### Configuration
 
@@ -331,26 +358,32 @@ Each side performs these steps, where *local* refers to this side and *remote* t
 1. Create a **local nonce** of 32 bytes from a cryptographically secure random generator.
 2. Send `type = "hello"`, `identity = <local identity>`, `nonce = <local nonce>`.
 3. `receive("hello")`, read `identity` (string) as the **remote identity**, and `nonce` (data, exactly 32 bytes) as the **remote nonce**.
+   If the remote nonce equals the local nonce, fail with `invalidMessage` (see below).
 4. Look up the key for the remote identity. An empty key is treated like an unknown identity.
    **If the identity is unknown, continue with a random key of 32 bytes**, so that the remote side can't distinguish
    unknown identities from wrong keys. Don't fail at this point.
 5. Compute the local proof, and send `type = "proof"`, `proof = <local proof>`:
    ```
    HMAC-SHA256(key, proofData("SOIL-shared-key",
-       string(local identity), string(remote identity), data(local nonce), data(remote nonce)))
+       string(local identity), string(remote identity), data(local nonce), data(remote nonce)
+       [, data(channel binding)]))
    ```
+   The channel binding is only appended if it is provided, see [channel binding](#channel-binding).
 6. `receive("proof")`, and read `proof` (data) as the remote proof.
 7. Compute the expected remote proof, with the identities and nonces swapped:
    ```
    HMAC-SHA256(key, proofData("SOIL-shared-key",
-       string(remote identity), string(local identity), data(remote nonce), data(local nonce)))
+       string(remote identity), string(local identity), data(remote nonce), data(local nonce)
+       [, data(channel binding)]))
    ```
 8. If the remote proof doesn't match (compared in **constant time**), or the identity was unknown in step 4,
    fail with `invalidCredentials`.
 9. Return the remote identity (without scopes).
 
 The order of the values differs for both sides, so a proof can't be reflected back to its sender,
-even if both sides have the same identity.
+even if both sides have the same identity. The values of both sides are only equal if the remote side sends the nonce
+of the local side, e.g. if an attacker reflects the messages of a side back to it. This is rejected in step 3,
+since the side would otherwise accept its own proof, if it knows a key for its own identity (e.g. a group key).
 
 ### Example
 
@@ -416,22 +449,29 @@ Each side performs these steps:
 3. `receive("hello")`:
    - If `identity` is present, it must be a string (the **remote identity**), otherwise `invalidMessage`.
    - If `nonce` is present, it must be data of exactly 32 bytes (the **remote nonce**), otherwise `invalidMessage`.
+   - If both the local and the remote nonce are present, and they are equal, fail with `invalidMessage`.
+     Otherwise an attacker could reflect the messages of a side back to it, and the side would verify its own signature,
+     if it knows the verification key of its own identity.
 4. If this side verifies the remote side, but the remote identity is absent, fail with `invalidCredentials`.
 5. If the remote nonce is present and this side has a signing key, sign and send `type = "proof"`, `signature = <signature>` over:
    ```
    proofData("SOIL-signature",
-       string(local identity), remote identity or null, data(remote nonce), local nonce or null)
+       string(local identity), remote identity or null, data(remote nonce), local nonce or null
+       [, data(channel binding)])
    ```
+   The channel binding is only appended if it is provided, see [channel binding](#channel-binding).
    If the remote nonce is present, but this side has no signing key, nothing is sent.
    The remote side then fails in step 4, and sends `rejected`, which this side receives during the confirmation.
 6. If this side doesn't verify the remote side, return no identity.
 7. `receive("proof")`, and read `signature` (data).
 8. Look up the verification key for the remote identity. This is done **after** receiving the proof,
-   so that unknown identities behave like wrong keys.
+   so that unknown identities behave like wrong keys. If the identity is unknown, verify the signature
+   with a random substitute key anyway, so that unknown identities can't be distinguished by timing.
 9. Verify the signature over the data signed by the remote side:
    ```
    proofData("SOIL-signature",
-       string(remote identity), local identity or null, data(local nonce), remote nonce or null)
+       string(remote identity), local identity or null, data(local nonce), remote nonce or null
+       [, data(channel binding)])
    ```
    Here, *local identity* is the identity this side sent in its `hello` message (null if it sent none),
    and *remote nonce* is the nonce of the remote `hello` message (null if there was none).
@@ -510,6 +550,7 @@ The Swift implementation reports these events to an optional handler, and other 
 | `authenticated(identity)` | The handshake is complete, and the method returned an identity of the remote side |
 | `limitExceeded(identity: nil, limit: "authentication attempts")` | The handshake failed with `rateLimited` |
 | `authenticationFailed(reason)` | The handshake failed with any other error |
+| `limitExceeded(identity: nil, limit: <description>)` | The messages held after the handshake, before the receiver was set, exceeded the size limit (reported once) |
 
 Events must never contain secrets (tokens, keys, nonces, proofs or signatures).
 
@@ -524,7 +565,9 @@ New methods should follow the same structure, so that they can be combined with 
 - Fail with `invalidCredentials` if the remote side failed to authenticate, so that it is notified.
 - Bind proofs to a unique label, both identities and fresh random nonces of the verifying side,
   using the [proof data](#proof-data) format.
-- Handle unknown identities like wrong credentials.
+- Append the [channel binding](#channel-binding) to the proof data, if it is provided.
+- Handle unknown identities like wrong credentials, also in timing.
+- Reject messages which make the values of both sides equal (e.g. the own nonce), so that reflected messages are detected.
 - Compare secrets and authentication codes in constant time.
 - Never send all messages of a step and then wait for a message that the remote side only sends conditionally,
   unless the condition is known from a previous message (see the `hello` message of the signature method).
@@ -545,6 +588,7 @@ and were computed independently from this specification.
 | Server nonce `Ns` | `404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f` (bytes `0x40` to `0x5f`) |
 | Ed25519 private key (seed) of the client | `606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f` (bytes `0x60` to `0x7f`) |
 | Ed25519 public key of the client | `174553b456dddfc6908ecab1c101fe6ab21e2baa0617795b7d43a63482993fd5` |
+| Channel binding `B` | `808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f` (bytes `0x80` to `0x9f`) |
 
 ### Shared key
 
@@ -613,6 +657,44 @@ Ed25519 signature (deterministic, RFC 8032):
 c4170cb00f6ef4e297d9dc995716a5e54101c026595582dbd0a2e735538dd304
 ```
 
+### Channel binding
+
+Proof data of the client with the shared key method, `proofData("SOIL-shared-key", "sensor", "server", Nc, Ns, B)`:
+
+```
+06 0000000000000006
+03 000000000000000f 534f494c2d7368617265642d6b6579
+03 0000000000000006 73656e736f72
+03 0000000000000006 736572766572
+04 0000000000000020 202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f
+04 0000000000000020 404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f
+04 0000000000000020 808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f
+```
+
+Proof of the client: `6cea51cbd617f40ad999e55ad4973f5d6dec6acbbfddb05172e3c24431f8b274`
+
+Proof of the server, over `proofData("SOIL-shared-key", "server", "sensor", Ns, Nc, B)`:
+`43b0e9b3c9fa79817239668dcc1df87dadacfe984d893a8d86b31416462e7779`
+
+Data signed by the client in a mutual signature handshake, `proofData("SOIL-signature", "sensor", "server", Ns, Nc, B)`:
+
+```
+06 0000000000000006
+03 000000000000000e 534f494c2d7369676e6174757265
+03 0000000000000006 73656e736f72
+03 0000000000000006 736572766572
+04 0000000000000020 404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f
+04 0000000000000020 202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f
+04 0000000000000020 808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f
+```
+
+Ed25519 signature (deterministic, RFC 8032):
+
+```
+2431ec203d2985f465267c97ba37ec4e4227b1b507259b8676f182cb451f9fb9
+b4be3def40ab14c8f8d258626eafd1cb0a1b0ea55c2aaaf267cf2e509d0ec400
+```
+
 ## Conformance checklist
 
 An implementation is compatible with the Swift implementation if it:
@@ -626,7 +708,11 @@ An implementation is compatible with the Swift implementation if it:
 - [ ] Sends `rejected` only for `invalidCredentials` and `rateLimited`, and closes the connection after every failure.
 - [ ] Keeps messages received before the connection closed readable, and doesn't fail when sending on a closed connection.
 - [ ] Holds messages received after the handshake until the receiver of the authenticated connection is set.
+- [ ] Limits the size of queued or held messages (a local policy, the Swift implementation estimates their memory, 4 MiB by default):
+      Exceeding it during the handshake fails it with `invalidMessage`, and afterwards closes the connection.
 - [ ] Computes proof data with the [canonical encoding](#canonical-encoding), and reproduces the [test vectors](#test-vectors).
-- [ ] Handles unknown identities like wrong keys (random key for shared keys, key lookup after the proof for signatures).
+- [ ] Appends a provided channel binding to the proof data of the shared key and signature methods, and nothing otherwise.
+- [ ] Handles unknown identities like wrong keys (random key for shared keys, key lookup after the proof and a substitute key for signatures).
+- [ ] Rejects a `hello` message with the own nonce with `invalidMessage` (shared key and signature methods).
 - [ ] Compares tokens and authentication codes in constant time.
 - [ ] Uses a cryptographically secure random generator for nonces and substitute keys.

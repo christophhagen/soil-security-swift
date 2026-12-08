@@ -9,11 +9,17 @@ import SoilSecurity
 
  Messages received after the handshake are held until a receiver is set for the first time,
  so that no messages are lost while the components using the connection are created.
+ The size of the held messages is limited, by an estimate of their memory (strings, data, and a fixed overhead per node and sample).
+ If the held messages exceed the limit, the connection is closed, and a ``SoilSecurity/SecurityEvent/limitExceeded(identity:limit:)`` is reported.
+ If the queued messages exceed the limit during the handshake, it fails with ``AuthenticationError/invalidMessage``.
  */
 public final class AuthenticatedConnection: @unchecked Sendable {
 
     /// The default maximum duration of a handshake
     public static let defaultTimeout: Duration = .seconds(10)
+
+    /// The default maximum estimated size of the messages held before the receiver is set (4 MiB)
+    public static let defaultMaxHeldBytes = 4 * 1024 * 1024
 
     /**
      The identity of the remote side, as determined by the authentication method.
@@ -88,16 +94,22 @@ extension AuthenticatedConnection {
      Each side sends `type = "accepted"` and waits for the confirmation of the remote side,
      or sends `type = "rejected"` if the remote side failed to authenticate (or is rate limited).
      The connection is closed if the handshake fails.
+     - Parameter channelBinding: The channel binding of an underlying encrypted connection, passed to the method
      - Parameter didStart: Called once the handshake receives messages
      */
     static func authenticate(
         _ connection: any MessageConnection,
         using method: some AuthenticationMethod,
+        channelBinding: Data?,
         timeout: Duration,
+        maxHeldBytes: Int,
         onEvent: SecurityEventHandler?,
         didStart: @Sendable () -> Void = { }
     ) async throws -> AuthenticatedConnection {
-        let inbox = HandshakeInbox()
+        let inbox = HandshakeInbox(limit: maxHeldBytes) {
+            onEvent?(.limitExceeded(identity: nil, limit: "\(maxHeldBytes) bytes of messages held before the receiver is set"))
+            return connection.close()
+        }
         await connection.setReceiver(inbox).wait()
         didStart()
         await connection.onClose { [weak inbox] in
@@ -109,7 +121,7 @@ extension AuthenticatedConnection {
         }
         defer { timer.cancel() }
 
-        let handshake = AuthenticationHandshake(connection: connection, inbox: inbox)
+        let handshake = AuthenticationHandshake(connection: connection, inbox: inbox, channelBinding: channelBinding)
         do {
             let identity = try await method.authenticate(handshake)
             try await handshake.send(HandshakeMessage(HandshakeMessage.accepted))

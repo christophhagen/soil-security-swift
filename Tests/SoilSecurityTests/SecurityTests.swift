@@ -105,3 +105,47 @@ import Testing
     #expect(event.description.contains("sensor"))
     #expect(event.logLevel == .warning)
 }
+
+// MARK: Held elements
+
+@Test func messageSizeGrowsWithContent() {
+    let small = MessageSize.estimate(.value(.data(Data(count: 10)), for: ["a"]))
+    let large = MessageSize.estimate(.value(.data(Data(count: 10_000)), for: ["a"]))
+    #expect(large - small == 9_990)
+    let nested = MessageSize.estimate(.value(.list([.string("abc"), .map(["key": .integer(1)])]), for: ["a", "b"]))
+    #expect(nested > small)
+}
+
+@Test func heldRelayLimitsTheSizeBeforeRelease() async {
+    let relay = HeldRelay<Data>(limit: 10, size: \.count)
+    #expect(relay.push(Data(count: 6)) != nil)
+    #expect(relay.push(Data(count: 4)) != nil)
+    // Exceeds the limit
+    #expect(relay.push(Data(count: 1)) == nil)
+
+    let received = Locked<[Int]>([])
+    await relay.release { frame in
+        received.value.append(frame.count)
+        return CompletedRequest()
+    }.wait()
+    // Not limited after the release
+    #expect(relay.push(Data(count: 100)) != nil)
+    #expect(received.value == [6, 4, 100])
+}
+
+/// A value protected by a lock
+private final class Locked<Value: Sendable>: @unchecked Sendable {
+
+    private let lock = NSLock()
+
+    private var stored: Value
+
+    init(_ value: Value) {
+        self.stored = value
+    }
+
+    var value: Value {
+        get { lock.withLock { stored } }
+        set { lock.withLock { stored = newValue } }
+    }
+}

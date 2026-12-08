@@ -1,5 +1,6 @@
 import Foundation
 import Soil
+import SoilSecurity
 
 /**
  Receives all messages of a connection.
@@ -9,6 +10,8 @@ import Soil
  which holds them until the receiver of the authenticated connection is set.
 
  Messages are accepted synchronously, so that their order is preserved.
+ The estimated size of the queued or held messages is limited (see `MessageSize`): More messages during the handshake fail it,
+ and more messages after the handshake call the overflow handler (once), which closes the connection.
  */
 final class HandshakeInbox: MessageReceiver, @unchecked Sendable {
 
@@ -16,8 +19,14 @@ final class HandshakeInbox: MessageReceiver, @unchecked Sendable {
 
     private let lock = NSLock()
 
-    /// The received messages, which were not read by the handshake yet
-    private var messages: [Message] = []
+    /// The received messages with their estimated sizes, which were not read by the handshake yet
+    private var messages: [(message: Message, size: Int)] = []
+
+    /// The total estimated size of the queued `messages`
+    private var queuedSize = 0
+
+    /// The maximum estimated size of the queued or held messages
+    private let limit: Int
 
     /// The handshake waiting for the next message
     private var waiter: Waiter?
@@ -28,29 +37,65 @@ final class HandshakeInbox: MessageReceiver, @unchecked Sendable {
     /// Indicate that messages are forwarded to the relay
     private var isComplete = false
 
+    /// Indicate that too many messages were held after the handshake
+    private var didOverflow = false
+
+    /// Called when too many messages are held after the handshake
+    private let onOverflow: @Sendable () -> any Request
+
     /// Holds the messages after the handshake
-    let relay = HeldRelay<Message>()
+    let relay: HeldRelay<Message>
+
+    /**
+     Create an inbox.
+     - Parameter limit: The maximum estimated size of the queued or held messages, in bytes
+     - Parameter onOverflow: Called once, if too many messages are held after the handshake
+     */
+    init(limit: Int, onOverflow: @escaping @Sendable () -> any Request) {
+        self.limit = limit
+        self.onOverflow = onOverflow
+        self.relay = HeldRelay(limit: limit, size: MessageSize.estimate)
+    }
 
     func accept(message: Message) -> any Request {
-        let (isComplete, waiter) = lock.withLock { () -> (Bool, Waiter?) in
+        // Only estimated during the handshake, afterwards the relay estimates held messages
+        let size = lock.withLock { isComplete } ? 0 : MessageSize.estimate(message)
+        let (isComplete, waiter, isOverflow) = lock.withLock { () -> (Bool, Waiter?, Bool) in
             if isComplete {
-                return (true, nil)
+                return (true, nil, false)
             }
             if let waiter {
                 self.waiter = nil
-                return (false, waiter)
+                return (false, waiter, false)
             }
             // Messages received before closing can still be read, e.g. a rejection.
-            if failure == nil || failure == .connectionClosed {
-                messages.append(message)
+            guard failure == nil || failure == .connectionClosed else {
+                return (false, nil, false)
             }
-            return (false, nil)
+            guard size <= limit - queuedSize else {
+                return (false, nil, true)
+            }
+            messages.append((message, size))
+            queuedSize += size
+            return (false, nil, false)
         }
         if isComplete {
-            return relay.push(message)
+            return relay.push(message) ?? overflow()
+        }
+        if isOverflow {
+            fail(.invalidMessage)
         }
         waiter?.resume(returning: .success(message))
         return CompletedRequest()
+    }
+
+    /// Call the overflow handler, if not already called
+    private func overflow() -> any Request {
+        let isFirst = lock.withLock {
+            defer { didOverflow = true }
+            return !didOverflow
+        }
+        return isFirst ? onOverflow() : CompletedRequest()
     }
 
     /// Wait for the next message
@@ -58,7 +103,9 @@ final class HandshakeInbox: MessageReceiver, @unchecked Sendable {
         try await withCheckedContinuation { (continuation: Waiter) in
             let result = lock.withLock { () -> Result<Message, AuthenticationError>? in
                 if !messages.isEmpty {
-                    return .success(messages.removeFirst())
+                    let (message, size) = messages.removeFirst()
+                    queuedSize -= size
+                    return .success(message)
                 }
                 if let failure {
                     return .failure(failure)
@@ -100,6 +147,7 @@ final class HandshakeInbox: MessageReceiver, @unchecked Sendable {
             self.failure = failure
             if error != .connectionClosed {
                 messages = []
+                queuedSize = 0
             }
             defer { self.waiter = nil }
             return (self.waiter, failure)
@@ -116,8 +164,10 @@ final class HandshakeInbox: MessageReceiver, @unchecked Sendable {
             isComplete = true
             failure = failure ?? .connectionClosed
             // Not released yet, so the messages are only held
-            messages.forEach { _ = relay.push($0) }
+            // The queued messages fit into the limit of the relay
+            messages.forEach { _ = relay.push($0.message) }
             messages = []
+            queuedSize = 0
         }
     }
 }

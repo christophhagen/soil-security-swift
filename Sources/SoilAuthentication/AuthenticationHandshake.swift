@@ -1,3 +1,4 @@
+import Foundation
 import Soil
 
 /**
@@ -11,13 +12,23 @@ import Soil
  */
 public final class AuthenticationHandshake: Sendable {
 
+    /**
+     A secret value which is unique to the underlying encrypted connection, and identical on both sides.
+
+     Methods should include it in their proofs, so that a proof is only valid on this connection,
+     and can't be relayed by an attacker between two different encrypted connections.
+     `nil`, if no channel binding was provided for the authentication.
+     */
+    public let channelBinding: Data?
+
     private let connection: any MessageConnection
 
     private let inbox: HandshakeInbox
 
-    init(connection: any MessageConnection, inbox: HandshakeInbox) {
+    init(connection: any MessageConnection, inbox: HandshakeInbox, channelBinding: Data?) {
         self.connection = connection
         self.inbox = inbox
+        self.channelBinding = channelBinding
     }
 
     /**

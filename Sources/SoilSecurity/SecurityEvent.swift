@@ -14,6 +14,9 @@ public enum SecurityEvent: Sendable {
     /// The authentication of a client failed
     case authenticationFailed(reason: any Error)
 
+    /// The handshake of an encrypted connection failed
+    case encryptionFailed(reason: any Error)
+
     /// A message was (partially) denied by an access policy
     case accessDenied(identity: String, operation: AccessOperation, path: Path)
 
@@ -35,6 +38,8 @@ extension SecurityEvent: CustomStringConvertible {
             "Authenticated '\(identity)'"
         case .authenticationFailed(let reason):
             "Authentication failed: \(reason)"
+        case .encryptionFailed(let reason):
+            "Encryption failed: \(reason)"
         case .accessDenied(let identity, let operation, let path):
             "Denied \(operation.rawValue) of \(path) for '\(identity)'"
         case .limitExceeded(let identity, let limit):
@@ -48,7 +53,7 @@ extension SecurityEvent: CustomStringConvertible {
     public var logLevel: LogLevel {
         switch self {
         case .authenticated: .info
-        case .authenticationFailed, .accessDenied, .limitExceeded: .warning
+        case .authenticationFailed, .encryptionFailed, .accessDenied, .limitExceeded: .warning
         case .protocolViolation: .error
         }
     }

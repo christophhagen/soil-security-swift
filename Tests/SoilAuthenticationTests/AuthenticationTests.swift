@@ -59,15 +59,44 @@ private func handshake(
     server: some AuthenticationMethod,
     encoding: any MessageEncoding = BinaryMessageEncoding(),
     serverTimeout: Duration = .seconds(5),
-    onEvent: SecurityEventHandler? = nil
+    serverMaxHeldBytes: Int = AuthenticatedConnection.defaultMaxHeldBytes,
+    onEvent: SecurityEventHandler? = nil,
+    clientBinding: Data? = nil,
+    serverBinding: Data? = nil
 ) async -> HandshakeResult {
     let (serverConnection, clientConnection) = MemoryConnection.pair()
     let (serverResult, clientResult) = await connect(
         server: serverConnection,
         client: clientConnection,
-        serverSide: { try await $0.authenticate(using: server, encoding: encoding, timeout: serverTimeout, onEvent: onEvent) },
-        clientSide: { try await $0.authenticate(using: client, encoding: encoding, timeout: .seconds(5)) })
+        serverSide: { try await $0.authenticate(using: server, channelBinding: serverBinding, encoding: encoding, timeout: serverTimeout, maxHeldBytes: serverMaxHeldBytes, onEvent: onEvent) },
+        clientSide: { try await $0.authenticate(using: client, channelBinding: clientBinding, encoding: encoding, timeout: .seconds(5)) })
     return .init(server: serverResult, client: clientResult, serverConnection: serverConnection, clientConnection: clientConnection)
+}
+
+/// Sends all received frames back, like an attacker reflecting the messages of a side
+private final class Reflector: FrameReceiver, @unchecked Sendable {
+
+    private let connection: MemoryConnection
+
+    init(_ connection: MemoryConnection) {
+        self.connection = connection
+    }
+
+    func accept(frame data: Data) -> any Request {
+        connection.send(message: data)
+    }
+}
+
+/// Authenticate a side, whose messages are reflected back to it
+private func reflectedHandshake(_ method: some AuthenticationMethod) async -> Result<AuthenticatedConnection, any Error> {
+    let (side, attacker) = MemoryConnection.pair()
+    let reflector = Reflector(attacker)
+    await attacker.setReceiver(reflector).wait()
+    let result = await result {
+        try await side.authenticate(using: method, encoding: BinaryMessageEncoding(), timeout: .seconds(5))
+    }
+    withExtendedLifetime(reflector) { }
+    return result
 }
 
 /// Check that messages are exchanged in both directions after the handshake
@@ -195,6 +224,13 @@ struct SharedKeyTests {
         // Same identities on both sides
         #expect(proofData("label", a, a, nonceA, nonceB) != proofData("label", a, a, nonceB, nonceA))
     }
+
+    @Test("Reflected messages are rejected, also if the key of the own identity is known")
+    func reflectedMessages() async {
+        let key = SecureRandom.bytes(32)
+        let result = await reflectedHandshake(SharedKeyAuthentication(identity: "node", keys: { _ in key }))
+        #expect(throws: AuthenticationError.invalidMessage) { try result.get() }
+    }
 }
 
 // MARK: Signature
@@ -271,6 +307,13 @@ struct SignatureTests {
         #expect(result.serverError == .rejected)
     }
 
+    @Test("Reflected messages are rejected, also if the key of the own identity is known")
+    func reflectedMessages() async {
+        let key = Curve25519.Signing.PrivateKey()
+        let result = await reflectedHandshake(SignatureAuthentication(identity: "node", key: key, remoteKeys: { _ in key.publicKey }))
+        #expect(throws: AuthenticationError.invalidMessage) { try result.get() }
+    }
+
     @Test("A signature of another identity is rejected")
     func otherIdentity() async {
         let other = Curve25519.Signing.PrivateKey()
@@ -300,6 +343,53 @@ struct SignatureTests {
 }
 
 // MARK: Rate limiting
+
+// MARK: Channel binding
+
+@Suite("Channel binding")
+struct ChannelBindingTests {
+
+    private static let binding = Data(repeating: 1, count: 32)
+
+    private static let cases: [(client: Data?, server: Data?, accepted: Bool)] = [
+        (binding, binding, true),
+        (binding, Data(repeating: 2, count: 32), false),
+        (binding, nil, false),
+        (nil, binding, false),
+    ]
+
+    @Test("Shared key proofs are bound to the channel", arguments: cases)
+    func sharedKey(client: Data?, server: Data?, accepted: Bool) async throws {
+        let key = SecureRandom.bytes(32)
+        let result = await handshake(
+            client: SharedKeyAuthentication(identity: "sensor", key: key, remoteIdentity: "server"),
+            server: SharedKeyAuthentication(identity: "server", key: key, remoteIdentity: "sensor"),
+            clientBinding: client,
+            serverBinding: server)
+        if accepted {
+            try await expectConnected(result)
+        } else {
+            #expect(result.serverError == .invalidCredentials)
+            #expect(result.clientError == .invalidCredentials)
+        }
+    }
+
+    @Test("Signatures are bound to the channel", arguments: cases)
+    func signature(client: Data?, server: Data?, accepted: Bool) async throws {
+        let clientKey = Curve25519.Signing.PrivateKey()
+        let result = await handshake(
+            client: SignatureAuthentication(identity: "sensor", key: clientKey),
+            server: SignatureAuthentication(remoteKeys: { $0 == "sensor" ? clientKey.publicKey : nil }),
+            clientBinding: client,
+            serverBinding: server)
+        if accepted {
+            #expect(try result.server.get().remoteIdentity == "sensor")
+        } else {
+            #expect(result.serverError == .invalidCredentials)
+            #expect(result.clientError == .rejected)
+        }
+    }
+}
 
 @Suite("Rate limiting")
 struct RateLimitTests {
@@ -375,8 +465,71 @@ private struct WaitingMethod: AuthenticationMethod {
     }
 }
 
+/// The number of messages sent by a `FloodingMethod`
+private let floodCount = 100
+
+/// A small limit of held bytes, which is exceeded by the messages of a `FloodingMethod`
+private let smallLimit = 2000
+
+/// A method which sends many messages, and then waits for the result
+private struct FloodingMethod: AuthenticationMethod {
+
+    func authenticate(_ handshake: AuthenticationHandshake) async throws -> Identity? {
+        for _ in 0..<floodCount {
+            try await handshake.send(HandshakeMessage("flood"))
+        }
+        return nil
+    }
+}
+
+/// A method which reads the messages of a `FloodingMethod`, after they arrived
+private struct SlowMethod: AuthenticationMethod {
+
+    func authenticate(_ handshake: AuthenticationHandshake) async throws -> Identity? {
+        try await Task.sleep(for: .milliseconds(200))
+        for _ in 0..<floodCount {
+            _ = try await handshake.receive("flood")
+        }
+        return "flooder"
+    }
+}
+
 @Suite("Handshake")
 struct HandshakeTests {
+
+    @Test("Messages queued during the handshake are limited by their size")
+    func floodedHandshake() async throws {
+        let result = await handshake(client: FloodingMethod(), server: SlowMethod(), serverMaxHeldBytes: smallLimit)
+        #expect(result.serverError == .invalidMessage)
+        #expect(await !result.serverConnection.isOpen())
+
+        // The same messages fit into the default limit
+        let accepted = await handshake(client: FloodingMethod(), server: SlowMethod())
+        #expect(try accepted.server.get().remoteIdentity == "flooder")
+    }
+
+    @Test("Messages held after the handshake beyond the size limit close the connection")
+    func tooManyHeldMessages() async throws {
+        let events = EventCollector()
+        let (server, client) = MemoryConnection.pair()
+        let (serverResult, clientResult) = await connect(
+            server: server,
+            client: client,
+            serverSide: { try await $0.authenticate(using: TokenVerification(token: "secret", identity: "admin"), encoding: BinaryMessageEncoding()) },
+            clientSide: { try await $0.authenticate(using: TokenAuthentication(token: "secret"), encoding: BinaryMessageEncoding(), maxHeldBytes: smallLimit, onEvent: events.handler) })
+        let authenticated = try serverResult.get()
+        let unread = try clientResult.get()
+        for index in 0..<floodCount {
+            await authenticated.send(message: .value(.integer(index), for: ["a"])).wait()
+        }
+        await waitForClose(of: client)
+        guard case .limitExceeded = events.events.last else {
+            Issue.record("Missing event")
+            return
+        }
+        #expect(events.events.count == 1)
+        withExtendedLifetime(unread) { }
+    }
 
     @Test("Custom methods")
     func customMethod() async throws {

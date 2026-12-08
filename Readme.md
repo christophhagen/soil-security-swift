@@ -55,6 +55,8 @@ and holds the messages received after the handshake until its receiver is set.
 Its `remoteIdentity` is the identity of the remote side, or `nil` if the method doesn't authenticate the remote side.
 If the handshake fails, the connection is closed, and an `AuthenticationError` (or the error of a method) is thrown.
 Security events (`authenticated`, `authenticationFailed` and `limitExceeded`) are reported to the optional `onEvent` handler.
+The held messages are limited by an estimate of their memory (`maxHeldBytes`, 4 MiB by default):
+If more messages arrive before the receiver is set, the connection is closed.
 
 ### Methods
 
@@ -77,6 +79,24 @@ let method = SignatureAuthentication(identity: "sensor", key: clientKey, remoteK
 
 Unknown identities are handled like wrong keys, so that the remote side can't find out which identities exist.
 The handshake only authenticates the start of the connection, so use an encrypted transport to also protect the connection afterwards.
+
+### Channel binding
+
+Over an encrypted connection, the shared key and signature proofs are bound to the connection with its `channelBinding`.
+An attacker in the middle then can't relay the handshake between two encrypted connections,
+so the methods are secure even if the encryption doesn't authenticate the remote side.
+The binding is used automatically when authenticating an `EncryptedConnection` with `authenticate(using:encoding:)`:
+
+```swift
+let encrypted = try await connection.encrypt(using: KeyExchangeEncryption())
+let messages = try await encrypted.authenticate(
+    using: SharedKeyAuthentication(identity: "sensor", key: key, remoteIdentity: "server"),
+    encoding: JsonMessageEncoding())
+```
+
+Both sides must use the channel binding, since it's not negotiated.
+When authenticating a message connection (e.g. after `apply(encoding:)`), pass the `channelBinding` explicitly.
+Tokens can't be bound, since they are transmitted as is, so only send them over encryption which authenticates the remote side.
 
 ### Rate limiting
 
@@ -127,7 +147,88 @@ struct PasswordVerification: AuthenticationMethod {
 
 ## Encryption
 
-TODO
+The `SoilEncryption` module encrypts and authenticates all frames of a connection, with keys established by a short handshake.
+It wraps a frame connection, and is itself a frame connection, so it works with any transport, any encoding,
+and can be combined with authentication:
+
+```
+Transport (FrameConnection) → Encryption → EncryptedConnection (FrameConnection) → Encoding → [Authentication] → Components
+```
+
+Both sides call the same function, each with its own `EncryptionMethod`:
+
+```swift
+import SoilEncryption
+
+// Server: Proves its identity with a signing key
+let encrypted = try await connection.encrypt(using: SignatureEncryption(key: serverKey))
+let messages = await encrypted.apply(encoding: JsonMessageEncoding())
+
+// Client: Verifies the public key of the server
+let encrypted = try await connection.encrypt(using: SignatureEncryption(remoteKey: serverPublicKey))
+```
+
+The returned `EncryptedConnection` is used instead of the original connection,
+and holds the frames received after the handshake until its receiver is set.
+If the handshake fails, the connection is closed, and an `EncryptionError` (or the error of a method) is thrown.
+If a frame is modified, dropped, replayed or reordered after the handshake, the connection is closed,
+and `SecurityEvent.protocolViolation` is reported to the optional `onEvent` handler.
+A failed handshake is reported as `encryptionFailed`, and held frames beyond `maxHeldBytes` (4 MiB by default) as `limitExceeded`.
+
+### Methods
+
+Both sides must use matching methods, since methods are not negotiated.
+All methods use an ephemeral key exchange (X25519), so the keys are unique for each connection,
+and can't be recovered later, even with long-term keys (forward secrecy):
+
+| Method | Authenticates | Description |
+| --- | --- | --- |
+| `KeyExchangeEncryption()` | Nobody | Protects against passive eavesdroppers. Combine it with an authentication bound to the [channel](#channel-binding) to also protect against an attacker in the middle. |
+| `SharedKeyEncryption(key:)` | Both sides | Only sides with the same key (e.g. 32 random bytes) derive the same keys. |
+| `SignatureEncryption(key:remoteKey:)` / `(key:)` / `(remoteKey:)` | One or both sides | Each side can sign its ephemeral key, and verify the key of the remote side (e.g. `Curve25519`, `P256`). |
+
+A common setup verifies the server with signatures, and authenticates the client over the encrypted connection,
+like TLS with a password:
+
+```swift
+// Client
+let messages = try await connection
+    .encrypt(using: SignatureEncryption(remoteKey: serverPublicKey))
+    .authenticate(using: TokenAuthentication(token: "secret"), encoding: JsonMessageEncoding())
+```
+
+### Ciphers
+
+The cipher is independent of the method, and is selected with `encrypt(using:cipher:)`.
+Both sides must use the same cipher:
+
+| Cipher | Description |
+| --- | --- |
+| `.chaChaPoly` (default) | ChaCha20-Poly1305, fast on all platforms |
+| `.aesGCM` | AES-256-GCM, for platforms with hardware acceleration, or where AES is required |
+
+Each encrypted frame is 16 bytes larger than the original frame. Nonces are derived from a counter, and are not transmitted.
+Keys are not renewed, so with AES-GCM, a connection is closed after encrypting 2^38 bytes (256 GiB) in one direction.
+
+### Custom methods
+
+New methods implement `EncryptionMethod`, exchange frames with the `EncryptionHandshake`, and return a secret shared by both sides.
+The keys are derived from the secret and all handshake frames, and confirmed by the connection:
+
+```swift
+struct PostQuantumEncryption: EncryptionMethod {
+
+    func exchangeKeys(_ handshake: EncryptionHandshake) async throws -> SymmetricKey {
+        // Each side must send fresh random data, e.g. an ephemeral public key
+        try await handshake.send(localPublicKey)
+        let remotePublicKey = try await handshake.receive(count: 32)
+        ...
+        return sharedSecret
+    }
+}
+```
+
+New ciphers implement `FrameCipher`. The [implementation guide](docs/Encryption.md) specifies the handshake, key derivation and frame format in detail.
 
 ## Authorization
 

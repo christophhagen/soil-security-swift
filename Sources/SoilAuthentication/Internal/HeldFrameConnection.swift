@@ -1,5 +1,6 @@
 import Foundation
 import Soil
+import SoilSecurity
 
 /**
  Wraps a frame connection, and holds received frames until released.
@@ -39,7 +40,8 @@ extension HeldFrameConnection: FrameReceiver {
 
     @discardableResult
     func accept(frame data: Data) -> any Request {
-        relay.push(data)
+        // Not limited, since the relay is released as soon as the handshake starts
+        relay.push(data) ?? CompletedRequest()
     }
 }
 
