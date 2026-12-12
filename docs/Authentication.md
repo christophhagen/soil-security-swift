@@ -39,6 +39,8 @@ The design follows a few principles:
 
 - **No negotiation.** Both sides are configured with matching methods in advance. No method names or versions are exchanged.
   If the methods don't match, the handshake fails with an `invalidMessage` error.
+  Protocol versions are not identified either, by design: Matching the two sides is part of the system architecture,
+  like the choice of the message encoding, see [versions and key renewal](../Readme.md#versions-and-key-renewal).
 - **No fixed roles.** Every method has the same interface on both sides: It exchanges messages,
   and then returns the identity of the remote side, or nothing if the method doesn't authenticate the remote side.
   This covers one-way authentication (in either direction) and mutual authentication.

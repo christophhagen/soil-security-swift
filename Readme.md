@@ -10,14 +10,18 @@ The package contains:
 - `SoilSecurity`: Shared primitives, such as signing keys, rate limiting and security events.
 
 The modules only depend on SOIL and [Swift Crypto](https://github.com/apple/swift-crypto), and work with any transport and encoding.
-Planned changes and possible extensions are described in the [roadmap](docs/Roadmap.md).
+Protocol versions and keys are not negotiated or renewed, see [versions and key renewal](#versions-and-key-renewal).
+
+The package contains the features which all implementations of SOIL must support, so that components in different languages can connect to each other.
+Features which only some applications need are intentionally not included, but can be built on the public interfaces,
+see the [extension ideas](docs/Extensions.md).
 
 ## Installation
 
 Add the package to the dependencies of your `Package.swift`, and add the product to your target:
 
 ```swift
-.package(url: "https://github.com/christophhagen/soil-security-swift.git", branch: "main"),
+.package(url: "https://github.com/christophhagen/soil-security-swift.git", from: "1.0.0"),
 ...
 .product(name: "SoilAuthentication", package: "soil-security-swift"),
 .product(name: "SoilEncryption", package: "soil-security-swift"),
@@ -181,6 +185,19 @@ If a frame is modified, dropped, replayed or reordered after the handshake, the 
 and `SecurityEvent.protocolViolation` is reported to the optional `onEvent` handler.
 A failed handshake is reported as `encryptionFailed`, and held frames beyond `maxHeldBytes` (4 MiB by default) as `limitExceeded`.
 
+Closing an encrypted connection sends an encrypted close frame, so that the remote side can detect
+if an attacker cut off the last frames. Check `closeState` once the connection is closed:
+
+```swift
+await encrypted.onClose {
+    switch encrypted.closeState {
+    case .closedByRemote: break // All frames of the remote side were received
+    case .truncated: break // Closed without a close frame, the last frames may be missing
+    default: break
+    }
+}
+```
+
 ### SOIL encryption and transport encryption
 
 SOIL encryption is independent of transport encryption (e.g. TLS with `wss://`):
@@ -189,7 +206,7 @@ SOIL encryption is independent of transport encryption (e.g. TLS with `wss://`):
   and authenticates servers with certificates. It ends at the first proxy or load balancer which terminates TLS.
 - **SOIL encryption** protects only the content of the frames, but end-to-end between the two SOIL endpoints,
   over any transport, and authenticates with pre-configured keys instead of certificates.
-  It doesn't renew keys or detect truncated connections, and requires an implementation on both sides.
+  It doesn't renew keys, and requires an implementation on both sides.
 
 Use TLS where the transport supports it, add SOIL encryption if frames pass through intermediaries which must not read them,
 and use SOIL encryption alone for transports without TLS. The [implementation guide](docs/Encryption.md#comparison-with-transport-encryption) compares both in detail.
@@ -251,6 +268,8 @@ struct PostQuantumEncryption: EncryptionMethod {
 ```
 
 New ciphers implement `FrameCipher`. The [implementation guide](docs/Encryption.md) specifies the handshake, key derivation and frame format in detail.
+A cipher may also only authenticate the frames without encrypting them, e.g. so that intermediaries can inspect them,
+see [integrity without confidentiality](docs/Encryption.md#integrity-without-confidentiality).
 
 ## Authorization
 
@@ -326,6 +345,50 @@ struct OwnDataOnly: AccessControl {
 The default implementations check each node of a tree, and can be replaced with more efficient checks for regions
 (`permitsAll` and `mayPermitAny`), like the implementation of `AccessPolicy`.
 
+## Versions and key renewal
+
+### Protocol versions
+
+The handshakes and frame formats are stable, and implementations in other languages can rely on the
+[authentication](docs/Authentication.md) and [encryption](docs/Encryption.md) guides and their test vectors.
+Since versions are not negotiated, a change to the protocol would break compatibility with existing components,
+and is only considered if a security issue requires it.
+
+The handshakes don't contain protocol versions, method names or cipher names, and nothing is negotiated, by design.
+If the two sides use different versions or configurations, the handshake fails with a generic error
+(e.g. `invalidMessage` for the authentication, or `keyMismatch` and `invalidFrame` for the encryption),
+without revealing which part didn't match.
+
+Matching the two sides is part of the architecture of a system, not of the protocol,
+just like the choice of transport, message encoding and keys, which must also match without being announced.
+This keeps the handshakes small, and avoids downgrade attacks, where an attacker forces both sides to fall back to a weaker option.
+Common cases can be handled outside the protocol:
+
+- **Coordinated updates.** Systems where all components are deployed together update both sides at the same time.
+- **Separate endpoints.** A server offers the old and the new configuration on separate endpoints (e.g. `/v1` and `/v2`, or different ports),
+  each with a fixed configuration. Clients move to the new endpoint at their own pace, and the old endpoint is removed afterwards.
+  The version is selected by the address, in the same way as the message encoding.
+- **Server first.** For changes which only add options (e.g. accepting additional identities or keys in a lookup),
+  the accepting side is updated first, and the other sides afterwards.
+- **Fallback.** A client may retry with an older configuration after a failed handshake, but an attacker can cause the failure,
+  so this is only acceptable as long as the older configuration is still considered secure.
+  The fallback should be removed once all servers support the new configuration.
+
+Each side should log its configuration (e.g. the method, cipher and endpoint), since the errors don't identify the mismatch.
+
+### Key renewal
+
+Keys are not renewed during a connection. The keys of an encrypted connection are only used for that connection,
+and a connection is closed once a key reaches the limit of its cipher (2^38 bytes in one direction for AES-GCM, see [Ciphers](#ciphers)).
+
+Components should establish a new connection instead, which performs a new handshake with new ephemeral keys.
+Many applications already reconnect automatically after a connection was closed (e.g. after network changes),
+and the same mechanism covers closed connections due to key limits.
+Long-term keys and tokens are replaced in the same way: Update the configuration or the key lookup,
+and close the existing connections, so that the components reconnect with the new keys.
+Reconnections should use a backoff, and should not be attempted automatically after errors which aren't temporary
+(`isTemporary` of `AuthenticationError` and `EncryptionError`, e.g. `rejected` or `keyMismatch`), since they won't change by retrying.
+
 ## License
 
 This repository is provided under the [MIT license](LICENSE.txt).
@@ -336,3 +399,4 @@ Contributions to this project are welcome.
 You may open issues, fix or expand documentation, provide new functionality or create more and better tests.
 If you have a minor contribution you can open a pull request right away.
 For any major contribution please open an issue first or discuss with the repository maintainer.
+New features may be added if they are commonly needed, and can't be implemented well with the public interfaces.

@@ -2,7 +2,7 @@
 
 ## Supported Versions
 
-SOIL Security in Swift is under active development. Please report any security
+Security fixes are provided for the latest release. Please report any security
 issue regardless of the version it was found in.
 
 ## Reporting a vulnerability

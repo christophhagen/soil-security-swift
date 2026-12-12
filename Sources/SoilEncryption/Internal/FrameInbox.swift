@@ -8,6 +8,8 @@ import SoilSecurity
  During the handshake, frames are queued until the handshake reads them.
  Once the handshake is complete, the remaining and all further frames are passed to the `relay`,
  which holds them until the encrypted connection is ready to decrypt them.
+ When the connection is closed, `nil` is passed to the relay after all frames,
+ so that the encrypted connection processes all frames (e.g. the close frame) before handling the close.
 
  Frames are accepted synchronously, so that their order is preserved.
  The total size of the frames queued during the handshake is limited, more frames fail it.
@@ -36,9 +38,13 @@ final class FrameInbox: FrameReceiver, @unchecked Sendable {
     /// Indicate that frames are forwarded to the relay
     private var isComplete = false
 
-    /// Holds the frames after the handshake, until the encrypted connection is created.
+    /// Indicate that the connection was closed
+    private var isClosed = false
+
+    /// Holds the frames after the handshake, until the encrypted connection is created,
+    /// followed by `nil` once the connection is closed.
     /// Not limited, since it only holds the frames queued during the handshake.
-    let relay = HeldRelay<Data>()
+    let relay = HeldRelay<Data?>()
 
     /**
      Create an inbox.
@@ -81,13 +87,14 @@ final class FrameInbox: FrameReceiver, @unchecked Sendable {
     func next() async throws(EncryptionError) -> Data {
         try await withCheckedContinuation { (continuation: Waiter) in
             let result = lock.withLock { () -> Result<Data, EncryptionError>? in
-                if let failure {
-                    return .failure(failure)
-                }
+                // Frames received before the connection was closed are still read
                 if !frames.isEmpty {
                     let frame = frames.removeFirst()
                     queuedSize -= frame.count
                     return .success(frame)
+                }
+                if let failure {
+                    return .failure(failure)
                 }
                 precondition(waiter == nil, "Only one handshake frame can be awaited at a time")
                 waiter = continuation
@@ -123,6 +130,32 @@ final class FrameInbox: FrameReceiver, @unchecked Sendable {
         waiter?.resume(returning: .failure(failure))
     }
 
+    /**
+     Handle the close of the connection.
+
+     During the handshake, the handshake fails once the queued frames are read.
+     Afterwards, `nil` is passed to the relay, after all received frames.
+     */
+    func connectionClosed() {
+        let (isComplete, waiter) = lock.withLock { () -> (Bool, Waiter?) in
+            guard !isClosed else {
+                return (false, nil)
+            }
+            isClosed = true
+            guard !isComplete else {
+                return (true, nil)
+            }
+            // The queued frames are kept, since they may complete the handshake
+            failure = failure ?? .connectionClosed
+            defer { self.waiter = nil }
+            return (false, self.waiter)
+        }
+        if isComplete {
+            _ = relay.push(nil)
+        }
+        waiter?.resume(returning: .failure(.connectionClosed))
+    }
+
     /// End the handshake successfully, and pass the remaining frames to the relay
     func complete() {
         lock.withLock {
@@ -132,6 +165,9 @@ final class FrameInbox: FrameReceiver, @unchecked Sendable {
             isComplete = true
             // Not released yet, so the frames are only held
             frames.forEach { _ = relay.push($0) }
+            if isClosed {
+                _ = relay.push(nil)
+            }
             frames = []
             queuedSize = 0
         }

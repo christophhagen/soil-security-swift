@@ -384,12 +384,15 @@ struct ConnectionTests {
         await client.send(message: Data(count: 6)).wait()
         await received.waitFor(count: 1)
         await client.send(message: Data(count: 6)).wait()
-        await waitForClose(of: serverConnection)
+        await waitForClose(of: server)
         #expect(await received.frames.count == 1)
         guard case .limitExceeded = events.events.first else {
             Issue.record("Missing event")
             return
         }
+        // Reaching the limit is a regular close, with a close frame
+        #expect(client.closeState == .closedLocally)
+        #expect(server.closeState == .closedByRemote)
     }
 
     @Test("An encrypted connection can be authenticated with any encoding")
@@ -415,6 +418,114 @@ struct ConnectionTests {
         try await client.get().send(message: .value(1, for: ["a"])).wait()
         await received.waitFor(count: 1)
         #expect(await received.messages.map(\.path) == [["a"]])
+    }
+}
+
+// MARK: Close
+
+/// Perform a key exchange, where the frames sent by the client can be modified
+private func connected(onEvent: SecurityEventHandler? = nil, modify: @escaping @Sendable (Int, Data) -> Data? = { $1 }) async throws -> (server: EncryptedConnection, client: EncryptedConnection, result: HandshakeResult) {
+    let result = await handshake(client: KeyExchangeEncryption(), server: KeyExchangeEncryption(), onEvent: onEvent, intercept: {
+        InterceptingConnection(wrapping: $0, modify: modify)
+    })
+    return try (result.server.get(), result.client.get(), result)
+}
+
+@Suite("Authenticated close")
+struct CloseTests {
+
+    @Test("A closed connection delivers all frames, and is closed by the remote side")
+    func regularClose() async throws {
+        let (server, client, _) = try await connected()
+        let received = FrameCollector()
+        await server.setReceiver(received).wait()
+        for index in 0..<3 {
+            client.send(message: Data([UInt8(index)]))
+        }
+        #expect(server.closeState == .open)
+        await client.close().wait()
+        #expect(client.closeState == .closedLocally)
+
+        await waitForClose(of: server)
+        #expect(server.closeState == .closedByRemote)
+        #expect(await received.frames == [Data([0]), Data([1]), Data([2])])
+        await waitForClose(of: client)
+        #expect(client.closeState == .closedLocally)
+    }
+
+    @Test("Frames held before the receiver is set are delivered after a regular close")
+    func heldFramesBeforeClose() async throws {
+        let (server, client, _) = try await connected()
+        client.send(message: Data([1]))
+        client.close()
+        await waitForClose(of: server)
+        #expect(server.closeState == .closedByRemote)
+
+        let received = FrameCollector()
+        await server.setReceiver(received).wait()
+        await received.waitFor(count: 1)
+        #expect(await received.frames == [Data([1])])
+    }
+
+    @Test("Closing the transport without a close frame is detected as truncation")
+    func truncated() async throws {
+        let events = EventCollector()
+        let (server, client, result) = try await connected(onEvent: events.handler)
+        client.send(message: Data([1]))
+        // An attacker closes the connection
+        result.clientConnection.close()
+        await waitForClose(of: server)
+        #expect(server.closeState == .truncated)
+        await waitForClose(of: client)
+        #expect(client.closeState == .truncated)
+        // Not reported, since it can't be distinguished from a failure of the transport
+        #expect(events.events.isEmpty)
+    }
+
+    @Test("A dropped close frame is detected as truncation")
+    func droppedCloseFrame() async throws {
+        // Public key, confirmation, one frame, close frame
+        let (server, client, _) = try await connected(modify: { index, frame in index == 3 ? nil : frame })
+        client.send(message: Data([1]))
+        client.close()
+        await waitForClose(of: server)
+        #expect(server.closeState == .truncated)
+    }
+
+    @Test("Dropped frames before the close frame are detected")
+    func droppedLastFrame() async throws {
+        let events = EventCollector()
+        let (server, client, _) = try await connected(onEvent: events.handler, modify: { index, frame in index == 3 ? nil : frame })
+        let received = FrameCollector()
+        await server.setReceiver(received).wait()
+        client.send(message: Data([1]))
+        client.send(message: Data([2]))
+        client.close()
+        await waitForClose(of: server)
+        #expect(server.closeState == .truncated)
+        #expect(await received.frames == [Data([1])])
+        guard case .protocolViolation = events.events.first else {
+            Issue.record("Missing event")
+            return
+        }
+    }
+
+    @Test("Frames are not sent after the close")
+    func noFramesAfterClose() async throws {
+        let recorder = Locked<InterceptingConnection?>(nil)
+        let result = await handshake(client: KeyExchangeEncryption(), server: KeyExchangeEncryption(), intercept: { connection in
+            let intercepting = InterceptingConnection(wrapping: connection)
+            recorder.value = intercepting
+            return intercepting
+        })
+        let client = try result.client.get()
+        await client.close().wait()
+        await client.send(message: Data([1])).wait()
+        await client.close().wait()
+        // Public key, confirmation, close frame
+        let frames = try #require(recorder.value).sentFrames
+        #expect(frames.count == 3)
+        #expect(frames[2].count == 16)
     }
 }
 
@@ -531,7 +642,7 @@ struct KeyDerivationTests {
         for index in 0..<3 {
             _ = first.send(Data([UInt8(index)]), through: sent)
         }
-        #expect(sent.frames.map { second.open($0) } == [Data([0]), Data([1]), Data([2])])
+        #expect(sent.frames.map { second.open($0) } == [.frame(Data([0])), .frame(Data([1])), .frame(Data([2]))])
         // The frames can't be decrypted in the other direction
         #expect(first.open(sent.frames[0]) == nil)
     }
@@ -549,6 +660,41 @@ struct KeyDerivationTests {
         #expect(receiver.open(sent.frames[1]) == nil)
         // Fails permanently
         #expect(receiver.open(sent.frames[0]) == nil)
+    }
+
+    @Test("The close frame is decrypted with the close key, and ends the direction")
+    func closeFrame() throws {
+        let secret = SymmetricKey(size: .bits256)
+        let a = [Data([1])]
+        let b = [Data([2])]
+        let sender = try SessionCipher(secret: secret, sent: a, received: b, cipher: ChaChaPolyCipher())
+        let receiver = try SessionCipher(secret: secret, sent: b, received: a, cipher: ChaChaPolyCipher())
+        let sent = RecordingConnection()
+        _ = sender.send(Data(), through: sent)
+        #expect(sender.sendClose(through: sent) != nil)
+        // Nothing is sent after the close frame
+        #expect(sender.sendClose(through: sent) == nil)
+        #expect(sender.send(Data(), through: sent) == nil)
+        #expect(sent.frames.count == 2)
+        // An empty data frame and the close frame have the same size, but differ
+        #expect(sent.frames[0].count == sent.frames[1].count)
+        #expect(receiver.open(sent.frames[0]) == .frame(Data()))
+        #expect(receiver.open(sent.frames[1]) == .close)
+        // No frames are decrypted after the close frame
+        #expect(receiver.open(sent.frames[1]) == nil)
+    }
+
+    @Test("A close frame with a skipped counter is rejected")
+    func closeFrameOrder() throws {
+        let secret = SymmetricKey(size: .bits256)
+        let a = [Data([1])]
+        let b = [Data([2])]
+        let sender = try SessionCipher(secret: secret, sent: a, received: b, cipher: AESGCMCipher())
+        let receiver = try SessionCipher(secret: secret, sent: b, received: a, cipher: AESGCMCipher())
+        let sent = RecordingConnection()
+        _ = sender.send(Data([0]), through: sent)
+        _ = sender.sendClose(through: sent)
+        #expect(receiver.open(sent.frames[1]) == nil)
     }
 
     @Test("Equal frames on both sides are rejected")

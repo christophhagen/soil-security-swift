@@ -7,6 +7,8 @@ import Foundation
  The cipher is independent of the ``EncryptionMethod``, so that any method can be combined with any cipher.
  Both sides of a connection must use the same cipher, since ciphers are not negotiated.
  Keys are always 32 bytes, and nonces 12 bytes, which are unique for each frame.
+ A custom cipher may also only authenticate the frames without encrypting them (e.g. with HMAC-SHA256 over the nonce and the frame),
+ see "Integrity without confidentiality" in the encryption guide (docs/Encryption.md).
  Keys are not renewed during a connection, so the connection is closed once a key has encrypted ``byteLimit`` bytes,
  and a new connection must be established.
  */

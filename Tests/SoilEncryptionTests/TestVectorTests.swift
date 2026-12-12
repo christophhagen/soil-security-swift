@@ -1,6 +1,7 @@
 import Crypto
 import Foundation
 import Testing
+import Soil
 import SoilSecurity
 @testable import SoilEncryption
 
@@ -37,6 +38,12 @@ struct EncryptionTestVectorTests {
         let firstFrames: [String]
         /// The frames sent by the second side, in the same order
         let secondFrames: [String]
+        let firstCloseKey: String
+        let secondCloseKey: String
+        /// The close frames sent by the first side with counter 2: ChaCha20-Poly1305, then AES-256-GCM
+        let firstCloseFrames: [String]
+        /// The close frames sent by the second side, in the same order
+        let secondCloseFrames: [String]
     }
 
     private let keyExchange = Expected(
@@ -56,7 +63,11 @@ struct EncryptionTestVectorTests {
             "28981109d01c19831764a41b4fcc92891f42c359",
             "b176e09482c80fb32d5ee42ae17aacb6",
             "d07699641782f5b8a41d1d9c4af56ff4c78a5e03",
-        ])
+        ],
+        firstCloseKey: "a054e63e1f0bb61b806cc25cf2afb045ee402a1136b2fe4a1709d0f66852218f",
+        secondCloseKey: "3b74691db70349169c4b58cfaca9f156d57a3c821667e3a5730f89ae603c01ff",
+        firstCloseFrames: ["3509a453425e6bbe22991205d1abb73b", "c2542c79c252ef116b4802cd04290694"],
+        secondCloseFrames: ["a03df1075cc94e9b1671a379da86ca42", "097b62eaf55d7a919531410f38096f30"])
 
     private let sharedKeyExchange = Expected(
         firstKey: "d712ea9b1cdf9dabcc13a8212e06e0d4052b2eab33ec35519c9df8d8f9f8211d",
@@ -75,7 +86,11 @@ struct EncryptionTestVectorTests {
             "ce4e2fd50a24781dc718640dd55ff6cc28f0b068",
             "cd4adddb33911457a0e35ef37f7ac7f3",
             "982d5785870641ab34b5766de928ba0484f0e362",
-        ])
+        ],
+        firstCloseKey: "2cf74ae6437155e54cc137c3d04080fb8cf83c53ec2d4fd60a783fca41fe0ae5",
+        secondCloseKey: "f61038bdc50d5a621c6828cc490db2adca3145fd052919ead9cb6154f053e7b8",
+        firstCloseFrames: ["80d898365d74d8db80f5fbc8ef651c24", "d3cc82907ffae3cd4336966440695feb"],
+        secondCloseFrames: ["f99da92a92f7df75865e960ba2e5d049", "0a5853887c50580afe05dd667d8dadd4"])
 
     @Test("X25519")
     func x25519() throws {
@@ -141,11 +156,15 @@ struct EncryptionTestVectorTests {
         #expect(second.prefix(32) == hex(expected.secondKey))
         #expect(second.suffix(12) == hex(expected.secondNonce))
         #expect(derive("binding", 32) == hex(expected.binding))
+        #expect(derive("first close", 32) == hex(expected.firstCloseKey))
+        #expect(derive("second close", 32) == hex(expected.secondCloseKey))
 
         let ciphers: [any FrameCipher] = [ChaChaPolyCipher(), AESGCMCipher()]
         for (index, cipher) in ciphers.enumerated() {
             let firstFrames = expected.firstFrames[(index * 2)...].prefix(2).map(hex)
             let secondFrames = expected.secondFrames[(index * 2)...].prefix(2).map(hex)
+            let firstClose = hex(expected.firstCloseFrames[index])
+            let secondClose = hex(expected.secondCloseFrames[index])
 
             // Independent encryption
             for (counter, plaintext) in [Data(), payload].enumerated() {
@@ -154,18 +173,62 @@ struct EncryptionTestVectorTests {
                 let otherKey = SymmetricKey(data: second.prefix(32))
                 #expect(try cipher.seal(plaintext, key: otherKey, nonce: SessionCipher.nonce(second.suffix(12), counter: UInt64(counter))) == secondFrames[counter])
             }
+            // The close frames use the close keys and counter 2
+            let firstCloseKey = SymmetricKey(data: hex(expected.firstCloseKey))
+            #expect(try cipher.seal(Data(), key: firstCloseKey, nonce: SessionCipher.nonce(first.suffix(12), counter: 2)) == firstClose)
+            let secondCloseKey = SymmetricKey(data: hex(expected.secondCloseKey))
+            #expect(try cipher.seal(Data(), key: secondCloseKey, nonce: SessionCipher.nonce(second.suffix(12), counter: 2)) == secondClose)
 
             // The session ciphers of both sides decrypt the frames of the other side
             let alice = try SessionCipher(secret: SymmetricKey(data: secret), sent: [alicePublicKey], received: [bobPublicKey], cipher: cipher)
             let bob = try SessionCipher(secret: SymmetricKey(data: secret), sent: [bobPublicKey], received: [alicePublicKey], cipher: cipher)
             #expect(alice.channelBinding == hex(expected.binding))
             #expect(bob.channelBinding == hex(expected.binding))
-            #expect(bob.open(firstFrames[0]) == Data())
-            #expect(bob.open(firstFrames[1]) == payload)
-            #expect(alice.open(secondFrames[0]) == Data())
-            #expect(alice.open(secondFrames[1]) == payload)
+            #expect(bob.open(firstFrames[0]) == .frame(Data()))
+            #expect(bob.open(firstFrames[1]) == .frame(payload))
+            #expect(bob.open(firstClose) == .close)
+            #expect(alice.open(secondFrames[0]) == .frame(Data()))
+            #expect(alice.open(secondFrames[1]) == .frame(payload))
+            #expect(alice.open(secondClose) == .close)
+
+            // The session ciphers send the same frames
+            let sent = SentFrames()
+            _ = alice.send(Data(), through: sent)
+            _ = alice.send(payload, through: sent)
+            _ = alice.sendClose(through: sent)
+            _ = bob.send(Data(), through: sent)
+            _ = bob.send(payload, through: sent)
+            _ = bob.sendClose(through: sent)
+            #expect(sent.frames == firstFrames + [firstClose] + secondFrames + [secondClose])
         }
     }
+}
+
+/// Records sent frames, without a remote side
+private final class SentFrames: FrameConnection, @unchecked Sendable {
+
+    private let lock = NSLock()
+
+    private var sent: [Data] = []
+
+    var frames: [Data] {
+        lock.withLock { sent }
+    }
+
+    func send(message: Data) -> any Request {
+        lock.withLock { sent.append(message) }
+        return CompletedRequest()
+    }
+
+    func setReceiver(_ receiver: (any FrameReceiver)?) -> any Request { CompletedRequest() }
+
+    func getReceiver() async -> (any FrameReceiver)? { nil }
+
+    func isOpen() async -> Bool { true }
+
+    func close() -> any Request { CompletedRequest() }
+
+    func onClose(perform block: @escaping @Sendable () -> Void) async { }
 }
 
 private func hex(_ string: String) -> Data {
