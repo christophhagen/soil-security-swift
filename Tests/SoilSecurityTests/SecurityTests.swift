@@ -43,9 +43,13 @@ import Testing
     for (signer, verifier) in pairs {
         let signature = try signer.sign(data)
         #expect(verifier.verify(signature, for: data))
-        #expect(!verifier.verify(signature, for: Data("other".utf8)))
+        // Evaluated outside #expect: the macro's call decomposition on an existential
+        // receiver trips a type-checker assertion in the Swift 6.2 Windows toolchain.
+        let verifiesOtherData = verifier.verify(signature, for: Data("other".utf8))
+        #expect(!verifiesOtherData)
     }
-    #expect(!Curve25519.Signing.PrivateKey().publicKey.verify(try ed25519.sign(data), for: data))
+    let otherKeyVerifies = Curve25519.Signing.PrivateKey().publicKey.verify(try ed25519.sign(data), for: data)
+    #expect(!otherKeyVerifies)
 }
 
 @Test func secureRandomBytesDiffer() {
