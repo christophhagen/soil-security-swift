@@ -48,7 +48,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        swift: ["6.2"]
+        # Exact patch version required (unlike the Linux image tag, "6.2" here
+        # installs 6.2.0, which lacks @nonexhaustive used by swift-crypto 5.x).
+        swift: ["6.2.4"]
     steps:
       - uses: actions/checkout@v4
       - uses: compnerd/gha-setup-swift@main
