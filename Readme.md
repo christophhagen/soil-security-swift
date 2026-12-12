@@ -66,7 +66,7 @@ Both sides must use matching methods, since methods are not negotiated:
 | --- | --- | --- |
 | `TokenAuthentication(token:)` and `TokenVerification(token:identity:)` / `(validate:)` | The presenting side | A token is sent to the remote side. Only send it over connections which authenticate the remote side (e.g. TLS). |
 | `SharedKeyAuthentication(identity:keys:)` / `(identity:key:remoteIdentity:)` | Both sides | Both sides prove that they know a key shared by their identities (HMAC-SHA256), without sending it. |
-| `SignatureAuthentication(identity:key:remoteKeys:)` / `(remoteKeys:)` | One or both sides | Each side can sign a challenge with its private key, and verify the remote side with public keys (e.g. `Curve25519`, `P256`). |
+| `SignatureAuthentication(identity:key:remoteKeys:)` / `(remoteKeys:)` | One or both sides | Each side can sign a challenge with its private key, and verify the remote side with public keys (e.g. `Curve25519`; `P256` is deprecated). |
 
 With shared keys and signatures, a client can verify the identity of the server, e.g. with signatures:
 
@@ -181,6 +181,19 @@ If a frame is modified, dropped, replayed or reordered after the handshake, the 
 and `SecurityEvent.protocolViolation` is reported to the optional `onEvent` handler.
 A failed handshake is reported as `encryptionFailed`, and held frames beyond `maxHeldBytes` (4 MiB by default) as `limitExceeded`.
 
+### SOIL encryption and transport encryption
+
+SOIL encryption is independent of transport encryption (e.g. TLS with `wss://`):
+
+- **TLS** protects one transport hop, including transport metadata (URLs, headers, cookies, websocket framing),
+  and authenticates servers with certificates. It ends at the first proxy or load balancer which terminates TLS.
+- **SOIL encryption** protects only the content of the frames, but end-to-end between the two SOIL endpoints,
+  over any transport, and authenticates with pre-configured keys instead of certificates.
+  It doesn't renew keys or detect truncated connections, and requires an implementation on both sides.
+
+Use TLS where the transport supports it, add SOIL encryption if frames pass through intermediaries which must not read them,
+and use SOIL encryption alone for transports without TLS. The [implementation guide](docs/Encryption.md#comparison-with-transport-encryption) compares both in detail.
+
 ### Methods
 
 Both sides must use matching methods, since methods are not negotiated.
@@ -191,7 +204,7 @@ and can't be recovered later, even with long-term keys (forward secrecy):
 | --- | --- | --- |
 | `KeyExchangeEncryption()` | Nobody | Protects against passive eavesdroppers. Combine it with an authentication bound to the [channel](#channel-binding) to also protect against an attacker in the middle. |
 | `SharedKeyEncryption(key:)` | Both sides | Only sides with the same key (e.g. 32 random bytes) derive the same keys. |
-| `SignatureEncryption(key:remoteKey:)` / `(key:)` / `(remoteKey:)` | One or both sides | Each side can sign its ephemeral key, and verify the key of the remote side (e.g. `Curve25519`, `P256`). |
+| `SignatureEncryption(key:remoteKey:)` / `(key:)` / `(remoteKey:)` | One or both sides | Each side can sign its ephemeral key, and verify the key of the remote side (e.g. `Curve25519`; `P256` is deprecated). |
 
 A common setup verifies the server with signatures, and authenticates the client over the encrypted connection,
 like TLS with a password:
@@ -215,6 +228,9 @@ Both sides must use the same cipher:
 
 Each encrypted frame is 16 bytes larger than the original frame. Nonces are derived from a counter, and are not transmitted.
 Keys are not renewed, so with AES-GCM, a connection is closed after encrypting 2^38 bytes (256 GiB) in one direction.
+
+Servers which accept JavaScript clients must use `.aesGCM`, since browsers don't provide ChaCha20-Poly1305.
+Encrypted frames are binary, so websocket connections must use binary messages, also for JSON encodings.
 
 ### Custom methods
 

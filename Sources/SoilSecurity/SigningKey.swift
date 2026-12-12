@@ -5,6 +5,7 @@ import Foundation
  A key which signs data, e.g. to prove the identity of a client, or to issue tokens.
 
  Conformances are provided for `Curve25519.Signing.PrivateKey`, `P256.Signing.PrivateKey` and ``HMACKey``.
+ P256 keys are deprecated, and only supported for existing deployments. Use Curve25519 (Ed25519) keys instead.
  Other keys (e.g. keys in a Secure Enclave) can be used by implementing the protocol.
  */
 public protocol SigningKey: Sendable {
@@ -21,6 +22,7 @@ public protocol SigningKey: Sendable {
  A key which verifies signatures, e.g. the public key of a client.
 
  Conformances are provided for `Curve25519.Signing.PublicKey`, `P256.Signing.PublicKey` and ``HMACKey``.
+ P256 keys are deprecated, and only supported for existing deployments. Use Curve25519 (Ed25519) keys instead.
  */
 public protocol VerificationKey: Sendable {
 

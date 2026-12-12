@@ -426,10 +426,14 @@ Both sides must use the same algorithm for a pair of keys. The Swift implementat
 | Key type | Signature (`signature` field) |
 | --- | --- |
 | Ed25519 (`Curve25519.Signing`) | 64 bytes, as specified in [RFC 8032](https://www.rfc-editor.org/rfc/rfc8032). The Swift implementation creates randomized signatures, which verify like deterministic ones. |
-| ECDSA P-256 (`P256.Signing`) | ECDSA with SHA-256 over the signed data, as the raw 64-byte concatenation `r ‖ s` (each 32 bytes big-endian), not DER |
+| ECDSA P-256 (`P256.Signing`), **deprecated** | ECDSA with SHA-256 over the signed data, as the raw 64-byte concatenation `r ‖ s` (each 32 bytes big-endian), not DER |
 | HMAC (`HMACKey`) | HMAC-SHA256 code over the signed data (32 bytes). Both sides then share the key, so prefer shared key authentication. |
 
 Other implementations may support further algorithms, if both sides agree on them.
+
+The use of P-256 is deprecated. New deployments must use Ed25519, and other implementations don't need to support P-256.
+P-256 keys are only accepted by the Swift implementation for existing deployments, and the support may be removed in a future version.
+P-256 is not supported for the key agreement of the [encryption](Encryption.md#methods).
 
 ### Messages
 

@@ -53,15 +53,26 @@ final class SessionCipher: @unchecked Sendable {
                 return nil
             }
             byteCount = total
-            var nonce = self.nonce
-            withUnsafeBytes(of: counter.bigEndian) { counter in
-                for (index, byte) in counter.enumerated() {
-                    nonce[nonce.startIndex + nonceSize - 8 + index] ^= byte
-                }
-            }
+            let nonce = SessionCipher.nonce(self.nonce, counter: counter)
             counter += 1
             return nonce
         }
+    }
+
+    /**
+     Compute the nonce of a frame.
+     - Parameter initial: The initial nonce of the direction (12 bytes)
+     - Parameter counter: The counter of the frame
+     - Returns: The initial nonce, where the last 8 bytes are XORed with the counter (big-endian)
+     */
+    static func nonce(_ initial: Data, counter: UInt64) -> Data {
+        var nonce = initial
+        withUnsafeBytes(of: counter.bigEndian) { counter in
+            for (index, byte) in counter.enumerated() {
+                nonce[nonce.startIndex + nonceSize - 8 + index] ^= byte
+            }
+        }
+        return nonce
     }
 
     private let cipher: any FrameCipher
