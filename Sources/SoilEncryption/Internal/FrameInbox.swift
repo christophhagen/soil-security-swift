@@ -55,11 +55,12 @@ final class FrameInbox: FrameReceiver, @unchecked Sendable {
     }
 
     func accept(frame data: Data) -> any Request {
+        // Properties are referenced via `self`, since the local constants shadow them
         let (isComplete, waiter, isOverflow) = lock.withLock { () -> (Bool, Waiter?, Bool) in
-            if isComplete {
+            if self.isComplete {
                 return (true, nil, false)
             }
-            if let waiter {
+            if let waiter = self.waiter {
                 self.waiter = nil
                 return (false, waiter, false)
             }
@@ -108,7 +109,9 @@ final class FrameInbox: FrameReceiver, @unchecked Sendable {
 
     /// Throw an error, if the handshake already ended
     func checkCanSend() throws(EncryptionError) {
-        let failure = lock.withLock { isComplete ? .connectionClosed : failure }
+        let failure = lock.withLock { () -> EncryptionError? in
+            self.isComplete ? .connectionClosed : self.failure
+        }
         if let failure {
             throw failure
         }
@@ -142,7 +145,7 @@ final class FrameInbox: FrameReceiver, @unchecked Sendable {
                 return (false, nil)
             }
             isClosed = true
-            guard !isComplete else {
+            guard !self.isComplete else {
                 return (true, nil)
             }
             // The queued frames are kept, since they may complete the handshake

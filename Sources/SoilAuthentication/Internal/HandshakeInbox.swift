@@ -59,12 +59,13 @@ final class HandshakeInbox: MessageReceiver, @unchecked Sendable {
 
     func accept(message: Message) -> any Request {
         // Only estimated during the handshake, afterwards the relay estimates held messages
-        let size = lock.withLock { isComplete } ? 0 : MessageSize.estimate(message)
+        // Properties are referenced via `self`, since the local constants shadow them
+        let size = lock.withLock { self.isComplete } ? 0 : MessageSize.estimate(message)
         let (isComplete, waiter, isOverflow) = lock.withLock { () -> (Bool, Waiter?, Bool) in
-            if isComplete {
+            if self.isComplete {
                 return (true, nil, false)
             }
-            if let waiter {
+            if let waiter = self.waiter {
                 self.waiter = nil
                 return (false, waiter, false)
             }
@@ -127,7 +128,9 @@ final class HandshakeInbox: MessageReceiver, @unchecked Sendable {
      so that the next receive reports a rejection sent by the remote side before closing.
      */
     func checkCanSend() throws(AuthenticationError) {
-        let failure = lock.withLock { isComplete ? .connectionClosed : failure }
+        let failure = lock.withLock { () -> AuthenticationError? in
+            self.isComplete ? .connectionClosed : self.failure
+        }
         if let failure, isComplete || failure != .connectionClosed {
             throw failure
         }
