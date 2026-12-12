@@ -42,7 +42,9 @@ jobs:
 
   windows:
     name: Windows (Swift ${{ matrix.swift }})
-    runs-on: windows-latest
+    # Pinned: windows-latest ships VS 2026 (MSVC 14.52), whose STL requires
+    # Clang 22+, but the Swift 6.2 toolchain bundles Clang 19 (error STL1000).
+    runs-on: windows-2022
     strategy:
       fail-fast: false
       matrix:
